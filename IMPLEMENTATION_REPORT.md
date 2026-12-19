@@ -11,9 +11,10 @@ calls `TourOptimizer`, which is also used by `debug_route.py`.
 - The requested duration is a hard upper bound on driving time.
 - CP-SAT selects one continuous route between the endpoints; matching endpoints
   produce a closed loop.
-- The optimizer maximizes the number of reachable POIs, then minimizes physical
-  road-edge reuse, prefers a route in the configured target-duration window,
-  and applies route-quality tie-breaks.
+- The optimizer maximizes the number of reachable POIs, then prefers routes in
+  the target-duration window and fills as much of the available time as possible.
+  Physical road-edge reuse is minimized after duration, with POI priority and
+  route quality used as later tie-breaks.
 - Reverse travel over the same physical OSM edge counts as reuse. Reuse is
   permitted up to the configured per-edge limit when enabled.
 - Bounded heuristic and shortest-path fallbacks prioritize returning a valid
@@ -44,7 +45,7 @@ Run the automated suite with:
 uv run --locked pytest
 ```
 
-Latest verification: **81 tests passed**. Python compilation, `uv lock --check`,
+Latest verification: **84 tests passed**. Python compilation, `uv lock --check`,
 and `git diff --check` also passed.
 
 The `validate_travel_time.py` script checks sample edge calculations and

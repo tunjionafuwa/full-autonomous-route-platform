@@ -78,13 +78,30 @@ class TourOptimizer:
         result = self._plan_with_cp_sat(
             graph, start, end, pois, time_budget_seconds
         )
-        if result is not None:
+        target_duration = time_budget_seconds * (
+            1.0 - self.config.time_tolerance_ratio
+        )
+        if (
+            result is not None
+            and result.feasible
+            and result.reached_destination
+            and result.duration_seconds >= target_duration
+        ):
             return result
+
         fallback = self._plan_with_heuristic(
             graph, start, end, pois, time_budget_seconds
         )
-        if fallback.feasible and fallback.reached_destination:
+        if (
+            fallback.feasible
+            and fallback.reached_destination
+            and (result is None or self._is_better(fallback, result))
+        ):
             return fallback
+
+        if result is not None:
+            return result
+
         shortest_route = self._plan_with_shortest_path_fallback(
             graph, start, end, pois, time_budget_seconds
         )
@@ -570,16 +587,20 @@ class TourOptimizer:
             value = solver.Value(expression)
             if status == cp_model.OPTIMAL:
                 model.Add(expression == value)
-            return solver, status == cp_model.OPTIMAL
+            elif maximize:
+                model.Add(expression >= value)
+            else:
+                model.Add(expression <= value)
+            return solver, True
 
         objectives = []
         if candidate_pois:
             objectives.append((poi_count, True))
         objectives.extend(
             (
-                (reuse_count, False),
                 (within_target_window, True),
                 (duration_expression, True),
+                (reuse_count, False),
             )
         )
         if candidate_pois:
@@ -587,13 +608,13 @@ class TourOptimizer:
         objectives.extend(((pattern_score, True), (route_cost, False)))
 
         solution_solver: Any = None
-        objective_proven = True
+        objective_solved = True
         for expression, maximize in objectives:
-            if not objective_proven:
+            if not objective_solved:
                 break
             if isinstance(expression, int):
                 continue
-            solution_solver, objective_proven = solve_current_objective(
+            solution_solver, objective_solved = solve_current_objective(
                 expression, maximize, solution_solver
             )
             if solution_solver is None:
@@ -604,7 +625,7 @@ class TourOptimizer:
             randomizer.randint(0, 1000) * selected_road[road.road_id]
             for road in candidate_roads
         )
-        if objective_proven:
+        if objective_solved:
             solution_solver, _ = solve_current_objective(
                 random_tie_break, True, solution_solver
             )
@@ -1281,8 +1302,7 @@ class TourOptimizer:
             time_budget_seconds=time_budget_seconds,
             explanation=[
                 "Driving time never exceeds the requested time budget.",
-                "POI count is maximized, then physical-edge reuse is minimized.",
-                "Routes within the target-duration window and longer durations are preferred next.",
+                "POI count and target-duration fit are prioritized before reducing edge reuse.",
             ],
         )
 
@@ -1439,8 +1459,6 @@ class TourOptimizer:
     def _is_better(self, candidate: TourResult, incumbent: TourResult) -> bool:
         if len(candidate.selected_pois) != len(incumbent.selected_pois):
             return len(candidate.selected_pois) > len(incumbent.selected_pois)
-        if candidate.reused_edge_count != incumbent.reused_edge_count:
-            return candidate.reused_edge_count < incumbent.reused_edge_count
 
         target_ratio = self.config.time_tolerance_ratio
         candidate_in_window = candidate.duration_seconds >= (
@@ -1454,6 +1472,8 @@ class TourOptimizer:
 
         if not math.isclose(candidate.duration_seconds, incumbent.duration_seconds):
             return candidate.duration_seconds > incumbent.duration_seconds
+        if candidate.reused_edge_count != incumbent.reused_edge_count:
+            return candidate.reused_edge_count < incumbent.reused_edge_count
         if not math.isclose(candidate.priority_score, incumbent.priority_score):
             return candidate.priority_score > incumbent.priority_score
         return candidate.objective_cost < incumbent.objective_cost

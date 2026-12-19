@@ -1,6 +1,7 @@
 import networkx as nx
 import pytest
 
+from city_route.routing import tour_optimizer as optimizer_module
 from city_route.config import RoutingConfig
 from city_route.models.tour import PointOfInterest
 from city_route.routing.tour_optimizer import TourOptimizer
@@ -55,6 +56,86 @@ def test_optimizer_prefers_longer_feasible_route_to_fill_time_budget():
     assert result.duration_seconds == pytest.approx(20)
     assert result.time_budget_seconds == pytest.approx(20)
     assert result.time_slack_seconds == pytest.approx(0)
+
+
+def test_optimizer_uses_bounded_reuse_to_fill_duration_when_unique_route_is_short():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", travel_time=300, osmid=10, key="start")
+    _add_edge(graph, "A", "T", travel_time=300, osmid=30, key="finish")
+    _add_edge(graph, "A", "B", travel_time=3300, osmid=20, key="out")
+    _add_edge(graph, "B", "A", travel_time=3300, osmid=20, key="return")
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=7200)
+
+    assert result.feasible and result.reached_destination
+    assert result.nodes == ["S", "A", "B", "A", "T"]
+    assert result.duration_seconds == pytest.approx(7200)
+    assert result.reused_edge_count == 1
+
+
+def test_optimizer_uses_heuristic_if_cp_sat_returns_a_short_feasible_route(monkeypatch):
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", travel_time=300, osmid=10, key="start")
+    _add_edge(graph, "A", "T", travel_time=300, osmid=30, key="finish")
+    _add_edge(graph, "A", "B", travel_time=3300, osmid=20, key="out")
+    _add_edge(graph, "B", "A", travel_time=3300, osmid=20, key="return")
+    optimizer = TourOptimizer()
+    short_result = optimizer._plan_with_shortest_path_fallback(
+        graph, "S", "T", [], 7200
+    )
+    assert short_result is not None
+    monkeypatch.setattr(
+        optimizer,
+        "_plan_with_cp_sat",
+        lambda *_args: short_result,
+    )
+
+    result = optimizer.plan(graph, "S", "T", [], time_budget_seconds=7200)
+
+    assert result.duration_seconds == pytest.approx(7200)
+    assert result.nodes == ["S", "A", "B", "A", "T"]
+
+
+def test_optimizer_continues_duration_search_after_feasible_objective(monkeypatch):
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", travel_time=300)
+    _add_edge(graph, "A", "T", travel_time=300)
+    _add_edge(graph, "S", "B", travel_time=1800)
+    _add_edge(graph, "B", "C", travel_time=1800)
+    _add_edge(graph, "C", "D", travel_time=1800)
+    _add_edge(graph, "D", "T", travel_time=1800)
+    real_solver_type = optimizer_module.cp_model.CpSolver
+    state = {"first_solve": True, "solve_count": 0}
+
+    class FeasibleFirstSolver:
+        def __init__(self):
+            self.solver = real_solver_type()
+
+        @property
+        def parameters(self):
+            return self.solver.parameters
+
+        def Solve(self, model):
+            status = self.solver.Solve(model)
+            state["solve_count"] += 1
+            if state["first_solve"] and status == optimizer_module.cp_model.OPTIMAL:
+                state["first_solve"] = False
+                return optimizer_module.cp_model.FEASIBLE
+            return status
+
+        def Value(self, expression):
+            return self.solver.Value(expression)
+
+        def BooleanValue(self, variable):
+            return self.solver.BooleanValue(variable)
+
+    monkeypatch.setattr(optimizer_module.cp_model, "CpSolver", FeasibleFirstSolver)
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=7200)
+
+    assert result.feasible and result.reached_destination
+    assert result.duration_seconds == pytest.approx(7200)
+    assert state["solve_count"] >= 3
 
 
 def test_optimizer_explores_equal_quality_road_alternatives_reproducibly():
