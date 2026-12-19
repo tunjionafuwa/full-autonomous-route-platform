@@ -40,6 +40,9 @@ ROAD_MODE_HIGHWAY_VALUES = {
     }),
     "Highway": frozenset({"motorway", "motorway_link", "trunk", "trunk_link"}),
 }
+CITY_PREFERRED_HIGHWAY_VALUES = frozenset(
+    {"living_street", "residential", "service", "unclassified"}
+)
 ROUTE_CORRIDOR_BUFFER_M = 2000.0
 POI_SNAP_TOLERANCE_M = 500.0
 GEOCODER_USER_AGENT = "Wayfinder City Route Studio"
@@ -173,12 +176,23 @@ def nearest_graph_nodes(
     ]
 
 
-def filter_graph_by_road_mode(graph: nx.MultiDiGraph, mode: str) -> nx.MultiDiGraph:
-    """Return a copy containing only edges in the selected OSM road class group."""
+def filter_graph_by_road_mode(
+    graph: nx.MultiDiGraph,
+    mode: str,
+    *,
+    preferred_city_roads_only: bool = False,
+) -> nx.MultiDiGraph:
+    """Return selected road classes, optionally restricting City to preferred minor roads."""
     if mode not in ROAD_MODE_HIGHWAY_VALUES:
         raise ValueError(f"Unknown road mode '{mode}'. Choose City, Rural, or Highway.")
+    if preferred_city_roads_only and mode != "City":
+        raise ValueError("Preferred City road filtering is available only in City mode.")
 
-    allowed_highway_values = ROAD_MODE_HIGHWAY_VALUES[mode]
+    allowed_highway_values = (
+        CITY_PREFERRED_HIGHWAY_VALUES
+        if preferred_city_roads_only
+        else ROAD_MODE_HIGHWAY_VALUES[mode]
+    )
     filtered = nx.MultiDiGraph()
     filtered.graph.update(graph.graph)
 

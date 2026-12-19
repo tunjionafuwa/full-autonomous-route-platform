@@ -282,7 +282,7 @@ class TimeFillMixin:
         reverse_graph = travel_graph.reverse(copy=False)
         minimum = self._minimum_target_duration_seconds(budget)
         goal = (minimum + budget) / 2.0
-        candidates, _ = self._shortlist_pois(
+        candidates, omitted_pois = self._shortlist_pois(
             travel_graph,
             start,
             end,
@@ -379,7 +379,16 @@ class TimeFillMixin:
 
         if not (minimum <= duration <= budget) or not route:
             return None
-        return self._build_fill_result(graph, route, start, end, pois, budget)
+        result = self._build_fill_result(
+            graph,
+            route,
+            start,
+            end,
+            candidates,
+            budget,
+        )
+        result.skipped_pois.extend(omitted_pois)
+        return result
 
     def _build_fill_result(
         self,

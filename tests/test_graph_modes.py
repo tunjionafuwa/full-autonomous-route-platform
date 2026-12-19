@@ -2,6 +2,7 @@ import networkx as nx
 import pytest
 
 from city_route.graph.loader import (
+    CITY_PREFERRED_HIGHWAY_VALUES,
     ROAD_MODE_HIGHWAY_VALUES,
     add_travel_attributes,
     filter_graph_by_road_mode,
@@ -85,6 +86,42 @@ def test_filter_preserves_multigraph_metadata_and_does_not_mutate_source():
     assert "highway" not in filtered[0][1]
     assert set(graph[0][1]) == {"city", "highway"}
     assert 9 in graph and 9 in filtered
+
+
+def test_city_preferred_filter_keeps_white_minor_road_classes_and_excludes_arterials():
+    filtered = filter_graph_by_road_mode(
+        build_graph(),
+        "City",
+        preferred_city_roads_only=True,
+    )
+
+    assert {key for _, _, key in filtered.edges(keys=True)} == {
+        "city",
+        "multi-value",
+        "city-link",
+        "rural",
+        "unclassified-road",
+    }
+    assert all(
+        any(
+            highway in CITY_PREFERRED_HIGHWAY_VALUES
+            for highway in (
+                data["highway"]
+                if isinstance(data["highway"], list)
+                else [data["highway"]]
+            )
+        )
+        for _, _, data in filtered.edges(data=True)
+    )
+
+
+def test_preferred_city_roads_filter_rejects_non_city_modes():
+    with pytest.raises(ValueError, match="available only in City mode"):
+        filter_graph_by_road_mode(
+            build_graph(),
+            "Rural",
+            preferred_city_roads_only=True,
+        )
 
 
 def test_filter_rejects_unknown_mode():

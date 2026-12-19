@@ -80,33 +80,35 @@ class TourOptimizer(TimeFillMixin):
         result = self._plan_with_cp_sat(
             graph, start, end, pois, time_budget_seconds
         )
-        if (
-            result is not None
-            and self._meets_duration_target(result, time_budget_seconds)
+        best: TourResult | None = None
+        if result is not None and self._meets_duration_target(
+            result, time_budget_seconds
         ):
-            return result
+            best = result
+            if len(best.selected_pois) == len(pois):
+                return best
 
         filled = self._plan_with_time_fill(
             graph, start, end, pois, time_budget_seconds
         )
         if filled is not None and self._meets_duration_target(
             filled, time_budget_seconds
-        ):
-            return filled
+        ) and (best is None or self._is_better(filled, best)):
+            best = filled
+            if len(best.selected_pois) == len(pois):
+                return best
 
         fallback = self._plan_with_heuristic(
             graph, start, end, pois, time_budget_seconds
         )
         if (
             self._meets_duration_target(fallback, time_budget_seconds)
-            and (result is None or self._is_better(fallback, result))
+            and (best is None or self._is_better(fallback, best))
         ):
-            return fallback
+            best = fallback
 
-        if result is not None and self._meets_duration_target(
-            result, time_budget_seconds
-        ):
-            return result
+        if best is not None:
+            return best
 
         if result is None:
             shortest_route = self._plan_with_shortest_path_fallback(
@@ -152,7 +154,14 @@ class TourOptimizer(TimeFillMixin):
     ) -> TourResult | None:
         if start not in graph or end not in graph:
             return None
-        roads, adjacency, _ = self._build_road_index(graph)
+        roads, adjacency, travel_graph = self._build_road_index(graph)
+        candidate_pois, _ = self._shortlist_pois(
+            travel_graph,
+            start,
+            end,
+            pois,
+            time_budget_seconds,
+        )
 
         def find_path(
             source: Hashable,
@@ -271,7 +280,9 @@ class TourOptimizer(TimeFillMixin):
 
         nodes: list[Hashable] = [start, *(road.target for road in route_roads)]
         selected_nodes: set[Hashable] = set(nodes)
-        selected_pois = [poi for poi in pois if poi.node in selected_nodes]
+        selected_pois = [
+            poi for poi in candidate_pois if poi.node in selected_nodes
+        ]
         selected_poi_names = {poi.name for poi in selected_pois}
         turn_penalty_seconds = sum(
             self._turn_penalty(graph, previous, road) or 0.0

@@ -1,4 +1,5 @@
 import random
+from types import SimpleNamespace
 
 import networkx as nx
 import pytest
@@ -234,6 +235,36 @@ def test_optimizer_explores_equal_quality_road_alternatives_reproducibly():
 
     assert len(explored_routes) > 1
     assert route_for_seed(4) == route_for_seed(4)
+
+
+def test_plan_compares_feasible_strategies_to_maximize_poi_count(monkeypatch):
+    optimizer = TourOptimizer()
+    pois = [PointOfInterest(f"POI {index}", index) for index in range(3)]
+
+    def candidate(count):
+        return SimpleNamespace(
+            selected_pois=[object() for _ in range(count)],
+            duration_seconds=10,
+            reused_edge_count=0,
+            priority_score=count,
+            objective_cost=0,
+        )
+
+    cp_result = candidate(1)
+    fill_result = candidate(2)
+    heuristic_result = candidate(3)
+    monkeypatch.setattr(optimizer, "_meets_duration_target", lambda *_args: True)
+    monkeypatch.setattr(optimizer, "_plan_with_cp_sat", lambda *_args: cp_result)
+    monkeypatch.setattr(optimizer, "_plan_with_time_fill", lambda *_args: fill_result)
+    monkeypatch.setattr(
+        optimizer,
+        "_plan_with_heuristic",
+        lambda *_args: heuristic_result,
+    )
+
+    result = optimizer.plan(nx.DiGraph(), "S", "T", pois, 10)
+
+    assert result is heuristic_result
 
 
 def test_optimizer_prioritizes_target_window_before_poi_count():

@@ -17,6 +17,7 @@ from shapely.ops import linemerge, transform
 from streamlit_folium import st_folium
 
 from city_route.config import RoutingConfig
+from city_route.graph.edge_identity import PhysicalEdgeId, edge_usage_key
 from city_route.graph.loader import (
     GEOCODER_USER_AGENT,
     POI_CATEGORY_FILTERS,
@@ -34,12 +35,12 @@ from city_route.graph.loader import (
 )
 from city_route.graph.preprocessing import prepare_graph
 from city_route.models.tour import PointOfInterest
-from city_route.routing.poi_sampling import sample_route_pois
 from city_route.routing.tour_optimizer import TourOptimizer
 
 
 DEFAULT_MAP_CENTER = (40.7580, -73.9855)
 GPX_NAMESPACE = "http://www.topografix.com/GPX/1/1"
+RECENT_ROUTE_HISTORY_LIMIT = 3
 ElementTree.register_namespace("", GPX_NAMESPACE)
 _endpoint_focus = st.components.v1.declare_component(
     "endpoint_focus",
@@ -302,6 +303,65 @@ def _select_edge_data(graph, u: str, v: str, edge_key=None):
         return min(candidates, key=lambda item: item[0])[2]
 
     return edge_data
+
+
+def _route_history_key(
+    city: str,
+    road_mode: str,
+    start: str,
+    end: str,
+) -> tuple[str, str, str, str]:
+    return (
+        city.strip().casefold(),
+        road_mode.strip().casefold(),
+        start.strip().casefold(),
+        end.strip().casefold(),
+    )
+
+
+def _edge_usage_identity(u, v, edge_key, attrs) -> PhysicalEdgeId:
+    return edge_usage_key(
+        str(u),
+        str(v),
+        str(edge_key) if edge_key is not None else "None",
+        attrs.get("osmid") or None,
+    )
+
+
+def _route_edge_usage_keys(graph, route) -> set[PhysicalEdgeId]:
+    if len(route.edge_keys) != len(route.nodes) - 1:
+        raise ValueError("The route edge keys do not match the route node sequence.")
+
+    identities = set()
+    for (source, target), edge_key in zip(
+        zip(route.nodes, route.nodes[1:]),
+        route.edge_keys,
+    ):
+        attrs = _select_edge_data(graph, source, target, edge_key)
+        if attrs is None:
+            raise ValueError(f"The route references missing road edge {source!r}->{target!r}.")
+        identities.add(_edge_usage_identity(source, target, edge_key, attrs))
+    return identities
+
+
+def _without_recent_route_edges(graph, recent_edges: set[PhysicalEdgeId]):
+    if not recent_edges:
+        return graph
+
+    alternative_graph = graph.copy()
+    if alternative_graph.is_multigraph():
+        for source, target, edge_key, attrs in list(
+            alternative_graph.edges(keys=True, data=True)
+        ):
+            if _edge_usage_identity(source, target, edge_key, attrs) in recent_edges:
+                alternative_graph.remove_edge(source, target, edge_key)
+    else:
+        for source, target, attrs in list(alternative_graph.edges(data=True)):
+            if _edge_usage_identity(source, target, None, attrs) in recent_edges:
+                alternative_graph.remove_edge(source, target)
+    if alternative_graph.number_of_edges() == graph.number_of_edges():
+        return graph
+    return alternative_graph
 
 
 def calculate_route_edge_metrics(graph, route_nodes, edge_keys=None):
@@ -670,6 +730,8 @@ def main() -> None:
 
     city = st.session_state.get("city", "Manhattan, New York City, NY, USA")
     route = st.session_state.get("route")
+    diversity_fallback_used = False
+    city_connector_fallback_used = False
 
     with st.container(key="topbar"):
         st.markdown(
@@ -696,7 +758,15 @@ def main() -> None:
                 )
             if st.session_state.get("map_search_error"):
                 st.error(st.session_state.map_search_error)
-            road_mode = st.selectbox("Road network", list(ROAD_MODE_HIGHWAY_VALUES), key="road-mode")
+            road_mode = st.selectbox(
+                "Road network",
+                list(ROAD_MODE_HIGHWAY_VALUES),
+                key="road-mode",
+                help=(
+                    "City mode first prefers living streets, residential, service, and unclassified "
+                    "roads, then allows broader road classes if needed to meet route constraints."
+                ),
+            )
             start = st.text_input("Start", key="start-input-widget", on_change=_on_start_input_change)
             end = st.text_input("Finish", key="end-input-widget", on_change=_on_end_input_change)
             with st.form("route-form"):
@@ -705,8 +775,9 @@ def main() -> None:
                     "Optional POIs",
                     options=list(POI_CATEGORY_FILTERS),
                     help=(
-                        "Choose one or more OpenStreetMap feature types. The planner "
-                        "will select as many individual locations as fit the trip time."
+                        "Choose one or more OpenStreetMap feature types. All available "
+                        "matching locations are considered, and the planner maximizes "
+                        "visited POIs within the trip-time limit."
                     ),
                     key="poi-categories",
                 )
@@ -718,6 +789,13 @@ def main() -> None:
                 st.session_state.map_view = "city"
                 st.session_state.route_generation_error = None
                 route = None
+                history_key = _route_history_key(city, road_mode, start, end)
+                route_history = st.session_state.setdefault("route-history", {})
+                recent_route_edges: set[PhysicalEdgeId] = set()
+                for previous_route_edges in route_history.get(history_key, [])[
+                    -RECENT_ROUTE_HISTORY_LIMIT:
+                ]:
+                    recent_route_edges.update(previous_route_edges)
                 try:
                     with st.spinner("Loading streets and finding a route..."):
                         base_graph = load_prepared_city_graph(city)
@@ -727,7 +805,7 @@ def main() -> None:
                             city,
                             tuple(poi_categories),
                         )
-                        requested_pois, _ = sample_route_pois(category_pois)
+                        requested_pois = category_pois
                         poi_coordinates = []
                         for poi in requested_pois:
                             if poi.coordinates is None:
@@ -735,16 +813,46 @@ def main() -> None:
                                     f"OSM POI '{poi.name}' is missing coordinates."
                                 )
                             poi_coordinates.append(poi.coordinates)
-                        graph = filter_graph_by_road_mode(base_graph, road_mode)
+                        full_mode_graph = filter_graph_by_road_mode(
+                            base_graph,
+                            road_mode,
+                        )
+                        city_preferred_first = road_mode == "City"
+                        graph = (
+                            filter_graph_by_road_mode(
+                                base_graph,
+                                "City",
+                                preferred_city_roads_only=True,
+                            )
+                            if city_preferred_first
+                            else full_mode_graph
+                        )
+                        alternative_graph = _without_recent_route_edges(
+                            graph,
+                            recent_route_edges,
+                        )
                         config = RoutingConfig()
 
-                        def plan_on_graph(current_graph):
+                        def plan_on_graph(current_graph, endpoint_graph=None):
+                            if endpoint_graph is None:
+                                endpoint_graph = current_graph
                             current_start = resolve_graph_node(
-                                current_graph, start, start_coordinates
+                                endpoint_graph,
+                                start,
+                                start_coordinates,
                             )
                             current_end = resolve_graph_node(
-                                current_graph, end, end_coordinates
+                                endpoint_graph,
+                                end,
+                                end_coordinates,
                             )
+                            if (
+                                current_start not in current_graph
+                                or current_end not in current_graph
+                            ):
+                                raise ValueError(
+                                    "The selected road classes do not connect to both endpoints."
+                                )
                             resolved_pois = []
                             unavailable_pois = []
                             snapped = nearest_graph_nodes(current_graph, poi_coordinates)
@@ -788,11 +896,76 @@ def main() -> None:
                         route = None
                         start_node = None
                         end_node = None
-                        if graph.number_of_edges() > 0:
+                        if alternative_graph.number_of_edges() > 0:
                             try:
-                                route, start_node, end_node = plan_on_graph(graph)
+                                route, start_node, end_node = plan_on_graph(
+                                    alternative_graph,
+                                    full_mode_graph,
+                                )
                             except (ValueError, nx.NetworkXException):
                                 route = None
+
+                        if route is None or not route.feasible or not route.reached_destination:
+                            if alternative_graph is not graph:
+                                try:
+                                    route, start_node, end_node = plan_on_graph(
+                                        graph,
+                                        full_mode_graph,
+                                    )
+                                except (ValueError, nx.NetworkXException):
+                                    route = None
+                                if (
+                                    route is not None
+                                    and route.feasible
+                                    and route.reached_destination
+                                ):
+                                    diversity_fallback_used = True
+
+                        if (
+                            (route is None or not route.feasible or not route.reached_destination)
+                            and city_preferred_first
+                        ):
+                            graph = full_mode_graph
+                            alternative_graph = _without_recent_route_edges(
+                                graph,
+                                recent_route_edges,
+                            )
+                            route = None
+                            start_node = None
+                            end_node = None
+                            if alternative_graph.number_of_edges() > 0:
+                                try:
+                                    route, start_node, end_node = plan_on_graph(
+                                        alternative_graph,
+                                        full_mode_graph,
+                                    )
+                                except (ValueError, nx.NetworkXException):
+                                    route = None
+
+                            if (
+                                route is None
+                                or not route.feasible
+                                or not route.reached_destination
+                            ) and alternative_graph is not graph:
+                                try:
+                                    route, start_node, end_node = plan_on_graph(
+                                        graph,
+                                        full_mode_graph,
+                                    )
+                                except (ValueError, nx.NetworkXException):
+                                    route = None
+                                if (
+                                    route is not None
+                                    and route.feasible
+                                    and route.reached_destination
+                                ):
+                                    diversity_fallback_used = True
+
+                            city_connector_fallback_used = (
+                                route is not None
+                                and route.feasible
+                                and route.reached_destination
+                            )
 
                         if route is None or not route.feasible or not route.reached_destination:
                             patch_graph = load_route_corridor_graph(
@@ -824,11 +997,50 @@ def main() -> None:
                                 mode_start_node,
                                 mode_end_node,
                             )
-                            route, start_node, end_node = plan_on_graph(graph)
-
-                        if not route.feasible or not route.reached_destination:
+                            recovery_alternative_graph = _without_recent_route_edges(
+                                graph,
+                                recent_route_edges,
+                            )
+                            route = None
+                            if recovery_alternative_graph.number_of_edges() > 0:
+                                try:
+                                    route, start_node, end_node = plan_on_graph(
+                                        recovery_alternative_graph
+                                    )
+                                except (ValueError, nx.NetworkXException):
+                                    route = None
                             if (
-                                start_node in graph
+                                (
+                                    route is None
+                                    or not route.feasible
+                                    or not route.reached_destination
+                                )
+                                and (
+                                    recovery_alternative_graph is not graph
+                                    or route is None
+                                )
+                            ):
+                                try:
+                                    route, start_node, end_node = plan_on_graph(graph)
+                                except (ValueError, nx.NetworkXException):
+                                    route = None
+                                if (
+                                    route is not None
+                                    and route.feasible
+                                    and route.reached_destination
+                                ):
+                                    diversity_fallback_used = True
+                            if city_preferred_first:
+                                city_connector_fallback_used = True
+
+                        if (
+                            route is None
+                            or not route.feasible
+                            or not route.reached_destination
+                        ):
+                            if (
+                                route is not None
+                                and start_node in graph
                                 and end_node in graph
                                 and nx.has_path(graph, start_node, end_node)
                             ):
@@ -864,6 +1076,12 @@ def main() -> None:
                                 f"No connected route was found using the selected {road_mode.lower()} "
                                 f"road classes, even after downloading road corridors.{mode_hint}"
                             )
+                        previous_routes = route_history.get(history_key, [])
+                        route_history[history_key] = [
+                            *previous_routes,
+                            _route_edge_usage_keys(graph, route),
+                        ][-RECENT_ROUTE_HISTORY_LIMIT:]
+                        st.session_state["route-history"] = route_history
                         st.session_state.city = city
                         st.session_state.route_mode = road_mode
                         st.session_state.route_graph = graph
@@ -942,6 +1160,16 @@ def main() -> None:
                 f'<div><div class="summary-value">{route.pattern_score:.0f}<span style="font-size:12px">/100</span></div><div class="summary-label">Pattern score</div></div></div>',
                 unsafe_allow_html=True,
             )
+            if diversity_fallback_used:
+                st.caption(
+                    "No route avoiding recently used roads met the constraints; "
+                    "showing the best feasible route."
+                )
+            if city_connector_fallback_used:
+                st.caption(
+                    "Local streets alone could not meet the constraints; "
+                    "larger City-mode roads were allowed as connectors."
+                )
             st.download_button(
                 "Download GPX",
                 data=build_route_gpx(

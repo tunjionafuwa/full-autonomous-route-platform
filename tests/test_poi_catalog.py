@@ -104,7 +104,7 @@ def test_optimizer_considers_all_feasible_pois_by_default():
     graph.add_edge("A", "T", weight=5)
     pois = [
         PointOfInterest(f"Stop {index}", "A")
-        for index in range(65)
+        for index in range(250)
     ]
 
     candidates, omitted = TourOptimizer()._shortlist_pois(

@@ -1,7 +1,12 @@
+from types import SimpleNamespace
+
+import networkx as nx
 import pytest
 from shapely.geometry import Polygon
 
 import app
+from city_route.config import RoutingConfig
+from city_route.routing.tour_optimizer import TourOptimizer
 
 
 def test_resolve_place_map_location_returns_state_bounds(monkeypatch):
@@ -131,6 +136,32 @@ def test_update_city_map_state_preserves_map_on_lookup_error(monkeypatch):
     assert session_state["map_view"] == "city"
     assert session_state["map_revision"] == 1
     assert session_state["map_search_error"] == "place not found"
+
+
+def test_route_diversity_avoids_recent_roads_within_the_duration_window():
+    graph = nx.MultiDiGraph()
+    graph.add_edge("S", "A", key="start-a", osmid=10, travel_time=5, length=5)
+    graph.add_edge("A", "T", key="a-finish", osmid=11, travel_time=5, length=5)
+    graph.add_edge("S", "B", key="start-b", osmid=20, travel_time=5, length=5)
+    graph.add_edge("B", "T", key="b-finish", osmid=21, travel_time=5, length=5)
+    previous_route = SimpleNamespace(
+        nodes=["S", "A", "T"],
+        edge_keys=["start-a", "a-finish"],
+    )
+
+    recent_edges = app._route_edge_usage_keys(graph, previous_route)
+    alternative_graph = app._without_recent_route_edges(graph, recent_edges)
+    route = TourOptimizer(RoutingConfig()).plan(
+        alternative_graph,
+        "S",
+        "T",
+        [],
+        time_budget_seconds=10,
+    )
+
+    assert route.feasible and route.reached_destination
+    assert route.nodes == ["S", "B", "T"]
+    assert route.duration_seconds == pytest.approx(10)
 
 
 def test_apply_map_point_selection_updates_selected_endpoint():
