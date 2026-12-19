@@ -133,54 +133,6 @@ def test_update_city_map_state_preserves_map_on_lookup_error(monkeypatch):
     assert session_state["map_search_error"] == "place not found"
 
 
-def test_update_map_camera_state_saves_viewport_center_and_zoom():
-    session_state = {}
-
-    updated = app.update_map_camera_state(
-        session_state,
-        {
-            "bounds": {
-                "_southWest": {"lat": 40.6, "lng": -74.1},
-                "_northEast": {"lat": 40.8, "lng": -73.9},
-            },
-            "center": {"lat": 40.7128, "lng": -74.006},
-            "zoom": 13.5,
-        },
-    )
-
-    assert updated is True
-    assert session_state["map-camera-center"] == pytest.approx((40.7128, -74.006))
-    assert session_state["map-camera-zoom"] == 13.5
-
-
-def test_update_map_camera_state_falls_back_to_bounds_center():
-    session_state = {}
-
-    updated = app.update_map_camera_state(
-        session_state,
-        {
-            "bounds": {
-                "_southWest": {"lat": 40.6, "lng": -74.1},
-                "_northEast": {"lat": 40.8, "lng": -73.9},
-            },
-            "zoom": 13,
-        },
-    )
-
-    assert updated is True
-    assert session_state["map-camera-center"] == pytest.approx((40.7, -74.0))
-    assert session_state["map-camera-zoom"] == 13
-
-
-def test_update_map_camera_state_ignores_missing_bounds():
-    session_state = {"map-camera-center": (1.0, 2.0), "map-camera-zoom": 8}
-
-    updated = app.update_map_camera_state(session_state, {"zoom": 14})
-
-    assert updated is False
-    assert session_state == {"map-camera-center": (1.0, 2.0), "map-camera-zoom": 8}
-
-
 def test_apply_map_point_selection_updates_selected_endpoint():
     session_state = {"map-point-target": "Finish", "map_revision": 2}
 

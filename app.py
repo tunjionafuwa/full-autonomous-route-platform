@@ -196,43 +196,6 @@ def add_city_boundary(map_object: folium.Map, session_state) -> bool:
     return True
 
 
-def update_map_camera_state(session_state, map_result) -> bool:
-    if not isinstance(map_result, dict):
-        return False
-
-    center = map_result.get("center")
-    if isinstance(center, dict):
-        try:
-            center = (float(center["lat"]), float(center["lng"]))
-        except (KeyError, TypeError, ValueError):
-            center = None
-    else:
-        center = None
-
-    if center is None:
-        bounds = map_result.get("bounds")
-        if not isinstance(bounds, dict):
-            return False
-        try:
-            southwest = bounds["_southWest"]
-            northeast = bounds["_northEast"]
-            center = (
-                (float(southwest["lat"]) + float(northeast["lat"])) / 2,
-                (float(southwest["lng"]) + float(northeast["lng"])) / 2,
-            )
-        except (KeyError, TypeError, ValueError):
-            return False
-
-    session_state["map-camera-center"] = center
-    try:
-        zoom = map_result.get("zoom")
-        if zoom is not None:
-            session_state["map-camera-zoom"] = float(zoom)
-    except (TypeError, ValueError):
-        pass
-    return True
-
-
 def resolve_location_coordinates(graph: nx.MultiDiGraph, query: str) -> tuple[float, float]:
     query = query.strip()
     if not query:
@@ -600,6 +563,18 @@ def _render_styles() -> None:
         .st-key-map-stage { position: fixed; inset: 0; z-index: 0; padding: 0; margin: 0; }
         .st-key-map-stage [data-testid="stCustomComponentV1"],
         .st-key-map-stage iframe { width: 100vw !important; height: 100vh !important; border: 0 !important; }
+        [data-stale="true"],
+        [data-testid="stale-element"],
+        .st-key-map-stage,
+        .st-key-map-stage *,
+        .st-key-config-panel,
+        .st-key-route-summary {
+            opacity: 1 !important;
+            transition: none !important;
+            filter: none !important;
+        }
+        .st-key-map-stage iframe { opacity: 1 !important; }
+        [data-testid="stStatusWidget"] { display: none !important; }
         .st-key-config-panel, .st-key-route-summary {
             position: fixed; z-index: 20; background: var(--paper); border: 1px solid rgba(29,41,39,.08);
             box-shadow: 0 10px 36px rgba(29,41,39,.13); border-radius: 10px;
@@ -694,55 +669,7 @@ def main() -> None:
     update_map_point_target(st.session_state, focused_endpoint)
 
     city = st.session_state.get("city", "Manhattan, New York City, NY, USA")
-    route_graph = st.session_state.get("route_graph")
     route = st.session_state.get("route")
-    map_view = st.session_state.get("map_view", "route" if route_graph is not None and route is not None else "city")
-    map_key = f"map-{map_view}-{st.session_state.map_revision}"
-    if map_view == "route" and route_graph is not None and route is not None:
-        route_map = render_route_map(route_graph, route)
-    else:
-        map_fit_pending = map_view == "city" and st.session_state.get("map_fit_pending", False)
-        camera_center = None if map_fit_pending else st.session_state.get("map-camera-center")
-        camera_zoom = None if map_fit_pending else st.session_state.get("map-camera-zoom")
-        route_map = folium.Map(
-            location=camera_center or st.session_state.get("map_center", DEFAULT_MAP_CENTER),
-            zoom_start=camera_zoom or 12,
-            tiles="OpenStreetMap",
-            control_scale=True,
-        )
-        map_bounds = st.session_state.get("map_bounds")
-        if map_fit_pending and map_bounds is not None:
-            west, south, east, north = map_bounds
-            route_map.fit_bounds([[south, west], [north, east]])
-        add_city_boundary(route_map, st.session_state)
-
-    endpoint_marker_group = folium.FeatureGroup()
-    add_endpoint_markers(endpoint_marker_group, st.session_state)
-    if st.session_state.get("map-point-target") in {"Start", "Finish"}:
-        route_map.get_root().header.add_child(
-            folium.Element("<style>.leaflet-container, .leaflet-container * { cursor: pointer !important; }</style>")
-        )
-
-    with st.container(key="map-stage"):
-        map_result = st_folium(
-            route_map,
-            height=1000,
-            use_container_width=True,
-            returned_objects=["last_clicked", "bounds", "zoom", "center"],
-            # returned_objects=[],
-            key=map_key,
-            feature_group_to_add=endpoint_marker_group,
-        )
-        update_map_camera_state(st.session_state, map_result)
-        if map_view == "city" and st.session_state.get("map_fit_pending", False):
-            st.session_state["map_fit_pending"] = False
-        point_selected = apply_map_point_selection(
-            st.session_state,
-            map_result.get("last_clicked") if map_result else None,
-            map_key,
-        )
-        if point_selected:
-            st.rerun()
 
     with st.container(key="topbar"):
         st.markdown(
@@ -943,7 +870,6 @@ def main() -> None:
                         st.session_state.route = route
                         st.session_state.map_view = "route"
                         st.session_state.map_revision += 1
-                    st.rerun()
                 except Exception as exc:  # pragma: no cover - streamlit only
                         st.session_state.route_generation_error = str(exc)
                         st.rerun()
@@ -952,6 +878,56 @@ def main() -> None:
             if st.button("Plan a route", key="open-config"):
                 st.session_state.config_open = True
                 st.rerun()
+
+    route_graph = st.session_state.get("route_graph")
+    route = st.session_state.get("route")
+    map_view = st.session_state.get(
+        "map_view",
+        "route" if route_graph is not None and route is not None else "city",
+    )
+    map_key = f"map-{map_view}-{st.session_state.map_revision}"
+    if map_view == "route" and route_graph is not None and route is not None:
+        route_map = render_route_map(route_graph, route)
+    else:
+        map_fit_pending = map_view == "city" and st.session_state.get("map_fit_pending", False)
+        route_map = folium.Map(
+            location=st.session_state.get("map_center", DEFAULT_MAP_CENTER),
+            zoom_start=12,
+            tiles="OpenStreetMap",
+            control_scale=True,
+        )
+        map_bounds = st.session_state.get("map_bounds")
+        if map_fit_pending and map_bounds is not None:
+            west, south, east, north = map_bounds
+            route_map.fit_bounds([[south, west], [north, east]])
+        add_city_boundary(route_map, st.session_state)
+
+    endpoint_marker_group = folium.FeatureGroup()
+    add_endpoint_markers(endpoint_marker_group, st.session_state)
+    picking = st.session_state.get("map-point-target") in {"Start", "Finish"}
+    if picking:
+        route_map.get_root().header.add_child(
+            folium.Element("<style>.leaflet-container, .leaflet-container * { cursor: pointer !important; }</style>")
+        )
+
+    with st.container(key="map-stage"):
+        map_result = st_folium(
+            route_map,
+            height=1000,
+            use_container_width=True,
+            returned_objects=["last_clicked"] if picking else [],
+            key=map_key,
+            feature_group_to_add=endpoint_marker_group,
+        )
+        if map_view == "city" and st.session_state.get("map_fit_pending", False):
+            st.session_state["map_fit_pending"] = False
+        point_selected = apply_map_point_selection(
+            st.session_state,
+            map_result.get("last_clicked") if map_result else None,
+            map_key,
+        )
+        if point_selected:
+            st.rerun()
 
     if route_generation_error := st.session_state.get("route_generation_error"):
         st.error(f"Unable to generate route: {route_generation_error}")
