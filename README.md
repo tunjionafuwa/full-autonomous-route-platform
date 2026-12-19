@@ -14,23 +14,27 @@ This repository provides a prototype city routing application built around a tim
 
 ## Routing strategy
 
-For every route, the planner treats the selected duration as a hard upper limit and
-uses an OR-Tools CP-SAT circuit model over directed road edges. The selected edges
-form one continuous route from the chosen start to finish; use the same place for
-both endpoints to request a closed loop. Edge times are rounded conservatively for
-the solver and the exact route duration is checked before it is returned.
+The planner treats the selected duration as a hard upper limit. For smaller
+candidate networks it uses an OR-Tools CP-SAT circuit model over directed road
+edges. Larger models are skipped before construction, and the planner instead
+builds routes from POI and filler waypoints connected by turn-aware, reuse-aware
+A* legs. Use the same place for both endpoints to request a closed loop. Edge
+times are rounded conservatively for CP-SAT and the exact route duration is
+checked before it is returned.
 
 The solver requires the driving duration to be between 95% and 100% of the
 selected duration; shorter routes are rejected rather than returned as successful.
 Within that range, it maximizes visited POIs, then minimizes physical road-edge
 reuse (including reverse-direction travel), which is allowed up to the configured
 per-edge limit when needed. POI priority and route quality break subsequent ties.
-If CP-SAT cannot produce a route, the planner tries the bounded turn-aware search
-and then a shortest-path fallback. Every fallback is subject to the same required
-duration range; if none finds a qualifying route, planning fails instead of
-returning a shorter itinerary. The displayed route polyline is rebuilt from the
-selected keyed road edges, oriented along the route, and its displayed distance and
-driving time are recalculated from that same edge sequence.
+CP-SAT feasibility is limited to five seconds. If it is skipped or does not find a
+route, the duration-filling waypoint planner tries to reach the target range; a
+bounded turn-aware search and shortest-path fallback follow. Every fallback must
+meet the required duration range or planning fails instead of returning a shorter
+itinerary. Waypoint POI selection is greedy rather than globally optimal. The
+displayed route polyline is rebuilt from the selected keyed road edges, oriented
+along the route, and its displayed distance and driving time are recalculated
+from that same edge sequence.
 
 When optional POI categories are selected, the planner loads matching OSM features
 (schools, colleges/universities, parks/gardens, museums/attractions, libraries, and
@@ -42,8 +46,9 @@ at the return to the start is included in pattern scoring.
 POIs farther than 500 m from a road in the selected mode are marked unavailable
 rather than counted as visited from a distant snap.
 All POIs that can individually fit are considered by default; `max_poi_candidates`
-can optionally cap that set. Model search is time-bounded, so its result is not a
-proof of global optimality. Infeasible or unreachable stops are reported as not visited.
+can optionally cap that set. CP-SAT and waypoint search are bounded, so their
+results are not proofs of global optimality. Infeasible or unreachable stops are
+reported as not visited.
 
 Select one or more feature types in the Streamlit planner's **Optional POIs** multi-select
 and generate the route. The route duration covers driving time; no additional stop time

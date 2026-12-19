@@ -13,8 +13,10 @@ from ortools.sat.python import cp_model
 from city_route.config import SEARCH_ITERATION_LIMIT, RoutingConfig
 from city_route.geometry.patterns import RoutePatternScorer
 from city_route.models.tour import PointOfInterest, TourResult
+from city_route.time_fill import TimeFillMixin
 
 _TourEvaluator = Callable[[tuple[PointOfInterest, ...]], TourResult | None]
+_CP_SAT_MAX_ARCS = 60_000
 
 
 @dataclass(frozen=True)
@@ -41,8 +43,8 @@ class _Label:
     road_id: int | None
 
 
-class TourOptimizer:
-    """Optimize an optional-POI tour with CP-SAT and a bounded-search fallback."""
+class TourOptimizer(TimeFillMixin):
+    """Optimize POI tours with CP-SAT and duration-filling fallbacks."""
 
     def __init__(self, config: RoutingConfig | None = None) -> None:
         self.config = config or RoutingConfig()
@@ -83,6 +85,14 @@ class TourOptimizer:
             and self._meets_duration_target(result, time_budget_seconds)
         ):
             return result
+
+        filled = self._plan_with_time_fill(
+            graph, start, end, pois, time_budget_seconds
+        )
+        if filled is not None and self._meets_duration_target(
+            filled, time_budget_seconds
+        ):
+            return filled
 
         fallback = self._plan_with_heuristic(
             graph, start, end, pois, time_budget_seconds
@@ -351,6 +361,16 @@ class TourOptimizer:
             self.config.max_reuse_count if self.config.allow_reuse else 0
         )
         max_physical_edge_uses = max_reuse_count + 1
+        out_count: dict[Hashable, int] = {}
+        for road in candidate_road_templates:
+            out_count[road.source] = out_count.get(road.source, 0) + 1
+        estimated_arc_count = (
+            sum(out_count.get(road.target, 0) for road in candidate_road_templates)
+            * max_physical_edge_uses**2
+        )
+        if estimated_arc_count > _CP_SAT_MAX_ARCS:
+            return None
+
         candidate_roads = []
         for road in candidate_road_templates:
             for _ in range(max_physical_edge_uses):
@@ -620,6 +640,7 @@ class TourOptimizer:
 
         solution_solver: Any = cp_model.CpSolver()
         solution_solver.parameters.num_search_workers = 1
+        solution_solver.parameters.max_time_in_seconds = 5.0
         if self.config.random_seed is not None:
             solution_solver.parameters.random_seed = self.config.random_seed
         feasibility_status = solution_solver.Solve(model)
@@ -1176,7 +1197,7 @@ class TourOptimizer:
             ),
         )
         goal_label: _Label | None = None
-        route_search_limit = 50_000 if not order else 8_000
+        route_search_limit = 15_000 if not order else 4_000
         expanded_labels = 0
 
         while queue and expanded_labels < route_search_limit:

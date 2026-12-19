@@ -1,3 +1,5 @@
+import random
+
 import networkx as nx
 import pytest
 
@@ -84,6 +86,59 @@ def test_optimizer_finds_long_route_across_many_unique_edges():
     assert result.feasible and result.reached_destination
     assert result.duration_seconds == pytest.approx(229 * 60)
     assert 228 * 60 <= result.duration_seconds <= 240 * 60
+
+
+def test_large_grid_uses_duration_filler_instead_of_cp_sat(monkeypatch):
+    graph = nx.MultiDiGraph()
+    rows = cols = 40
+    for row in range(rows):
+        for col in range(cols):
+            graph.add_node((row, col), x=float(col), y=float(row))
+
+    randomizer = random.Random(42)
+    edge_id = 0
+    for row in range(rows):
+        for col in range(cols):
+            for neighbor in ((row + 1, col), (row, col + 1)):
+                if neighbor[0] >= rows or neighbor[1] >= cols:
+                    continue
+                travel_time = randomizer.randint(45, 75)
+                for source, target in (((row, col), neighbor), (neighbor, (row, col))):
+                    graph.add_edge(
+                        source,
+                        target,
+                        key=edge_id,
+                        osmid=edge_id,
+                        travel_time=travel_time,
+                        length=travel_time * 2,
+                    )
+                edge_id += 1
+
+    def fail_if_cp_sat_starts():
+        pytest.fail("The large graph should bypass CP-SAT.")
+
+    monkeypatch.setattr(
+        optimizer_module.cp_model,
+        "CpSolver",
+        fail_if_cp_sat_starts,
+    )
+    pois = [
+        PointOfInterest(f"POI {index}", node, priority=index + 1)
+        for index, node in enumerate(
+            ((8, 8), (12, 20), (20, 12), (25, 28), (32, 32))
+        )
+    ]
+    optimizer = TourOptimizer(RoutingConfig(random_seed=7))
+    result = optimizer.plan(graph, (0, 0), (39, 39), pois, 120 * 60)
+    loop = optimizer.plan(graph, (0, 0), (0, 0), [], 120 * 60)
+
+    assert result.feasible and result.reached_destination
+    assert 114 * 60 <= result.duration_seconds <= 120 * 60
+    assert result.reused_edge_count == 0
+    assert len(result.selected_pois) == len(pois)
+    assert loop.feasible and loop.reached_destination
+    assert loop.nodes[0] == loop.nodes[-1] == (0, 0)
+    assert 114 * 60 <= loop.duration_seconds <= 120 * 60
 
 
 def test_optimizer_uses_bounded_reuse_to_fill_duration_when_unique_route_is_short():

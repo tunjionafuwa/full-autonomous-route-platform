@@ -10,16 +10,18 @@ calls `TourOptimizer`, which is also used by `debug_route.py`.
 
 - The requested duration is a hard upper bound, and routes below the configured
   target-duration minimum are rejected.
-- CP-SAT selects one continuous route between the endpoints; matching endpoints
-  produce a closed loop.
+- CP-SAT selects one continuous route between the endpoints for smaller models;
+  larger models use duration-filling waypoints joined by turn-aware A* legs.
+  Matching endpoints produce a closed loop.
 - A route is feasible only when its driving duration is between 95% and 100% of
   the requested duration; shorter routes are rejected. Within that range, the
   optimizer maximizes POIs, then reduces physical-edge reuse and applies
   route-quality tie-breaks.
 - Reverse travel over the same physical OSM edge counts as reuse. Reuse is
   permitted up to the configured per-edge limit when enabled.
-- Bounded heuristic and shortest-path fallbacks are accepted only when they meet
-  the target-duration range, but may not optimize POI count.
+- The waypoint planner, bounded heuristic, and shortest-path fallback are
+  accepted only when they meet the target-duration range. Waypoint POI selection
+  is greedy and may not be globally optimal.
 - Route distance and driving time in the app are recalculated from the selected
   keyed road edges. The map labels selected POIs as visited and other loaded
   POIs as not visited.
@@ -35,8 +37,8 @@ estimated.
 
 Travel times are estimates derived from road lengths and speed tags; they do
 not include live traffic or time spent stopped at POIs. OSM comfort and safety
-costs are heuristic and are not safety guarantees. CP-SAT search is
-time-bounded, so a feasible result is not necessarily globally optimal.
+costs are heuristic and are not safety guarantees. CP-SAT and waypoint searches
+are bounded, so a feasible result is not necessarily globally optimal.
 
 ## Validation
 
@@ -46,7 +48,7 @@ Run the automated suite with:
 uv run --locked pytest
 ```
 
-Latest verification: **87 tests passed**. Python compilation, `uv lock --check`,
+Latest verification: **88 tests passed**. Python compilation, `uv lock --check`,
 and `git diff --check` also passed.
 
 The `validate_travel_time.py` script checks sample edge calculations and
