@@ -24,7 +24,8 @@ calls `TourOptimizer`, which is also used by `debug_route.py`.
   is greedy and may not be globally optimal.
 - Route distance and driving time in the app are recalculated from the selected
   keyed road edges. The map labels selected POIs as visited and other loaded
-  POIs as not visited.
+  POIs as not visited. Up to 200 POIs are randomly sampled across all selected
+  categories for route planning; unsampled POIs remain visible as not visited.
 
 ## Network and data handling
 
@@ -48,7 +49,7 @@ Run the automated suite with:
 uv run --locked pytest
 ```
 
-Latest verification: **88 tests passed**. Python compilation, `uv lock --check`,
+Latest verification: **90 tests passed**. Python compilation, `uv lock --check`,
 and `git diff --check` also passed.
 
 The `validate_travel_time.py` script checks sample edge calculations and

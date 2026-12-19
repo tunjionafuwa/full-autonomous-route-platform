@@ -34,6 +34,7 @@ from city_route.graph.loader import (
 )
 from city_route.graph.preprocessing import prepare_graph
 from city_route.models.tour import PointOfInterest
+from city_route.routing.poi_sampling import sample_route_pois
 from city_route.routing.tour_optimizer import TourOptimizer
 
 
@@ -799,7 +800,9 @@ def main() -> None:
                             city,
                             tuple(poi_categories),
                         )
-                        requested_pois = category_pois
+                        requested_pois, unsampled_pois = sample_route_pois(
+                            category_pois
+                        )
                         poi_coordinates = []
                         for poi in requested_pois:
                             if poi.coordinates is None:
@@ -854,7 +857,9 @@ def main() -> None:
                                 >= minimum_duration_seconds
                                 and edge_duration_seconds <= target_time_minutes * 60
                             )
-                            result.skipped_pois.extend(unavailable_pois)
+                            result.skipped_pois.extend(
+                                [*unavailable_pois, *unsampled_pois]
+                            )
                             return result, current_start, current_end
 
                         route = None
