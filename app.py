@@ -800,9 +800,7 @@ def main() -> None:
                             city,
                             tuple(poi_categories),
                         )
-                        requested_pois, unsampled_pois = sample_route_pois(
-                            category_pois
-                        )
+                        requested_pois, _ = sample_route_pois(category_pois)
                         poi_coordinates = []
                         for poi in requested_pois:
                             if poi.coordinates is None:
@@ -857,9 +855,7 @@ def main() -> None:
                                 >= minimum_duration_seconds
                                 and edge_duration_seconds <= target_time_minutes * 60
                             )
-                            result.skipped_pois.extend(
-                                [*unavailable_pois, *unsampled_pois]
-                            )
+                            result.skipped_pois.extend(unavailable_pois)
                             return result, current_start, current_end
 
                         route = None

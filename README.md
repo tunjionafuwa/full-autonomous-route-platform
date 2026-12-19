@@ -46,10 +46,10 @@ at the return to the start is included in pattern scoring.
 POIs farther than 500 m from a road in the selected mode are marked unavailable
 rather than counted as visited from a distant snap.
 For route planning, the app samples up to 200 POIs uniformly from the combined
-set of selected categories. POIs outside that sample are still shown on the map
-as not visited. CP-SAT and waypoint search are bounded, so their results are not
-proofs of global optimality. Infeasible or unreachable stops are also reported as
-not visited.
+set of selected categories. Only those sampled POIs are shown on the map, marked
+as visited or not visited. CP-SAT and waypoint search are bounded, so their
+results are not proofs of global optimality. Infeasible or unreachable stops are
+also reported as not visited.
 
 Select one or more feature types in the Streamlit planner's **Optional POIs** multi-select
 and generate the route. The route duration covers driving time; no additional stop time

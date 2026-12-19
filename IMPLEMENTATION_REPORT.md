@@ -23,9 +23,9 @@ calls `TourOptimizer`, which is also used by `debug_route.py`.
   accepted only when they meet the target-duration range. Waypoint POI selection
   is greedy and may not be globally optimal.
 - Route distance and driving time in the app are recalculated from the selected
-  keyed road edges. The map labels selected POIs as visited and other loaded
-  POIs as not visited. Up to 200 POIs are randomly sampled across all selected
-  categories for route planning; unsampled POIs remain visible as not visited.
+  keyed road edges. Up to 200 POIs are randomly sampled across all selected
+  categories; only that sample is shown on the map, labeled as visited or not
+  visited.
 
 ## Network and data handling
 
