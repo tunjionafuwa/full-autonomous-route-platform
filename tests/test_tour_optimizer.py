@@ -71,6 +71,21 @@ def test_optimizer_accepts_route_at_minimum_target_duration():
     assert result.duration_seconds == pytest.approx(228 * 60)
 
 
+def test_optimizer_finds_long_route_across_many_unique_edges():
+    graph = nx.MultiDiGraph()
+    previous = "S"
+    for index in range(229):
+        target = "T" if index == 228 else f"N{index}"
+        _add_edge(graph, previous, target, travel_time=60)
+        previous = target
+
+    result = TourOptimizer().plan(graph, "S", "T", [], 240 * 60)
+
+    assert result.feasible and result.reached_destination
+    assert result.duration_seconds == pytest.approx(229 * 60)
+    assert 228 * 60 <= result.duration_seconds <= 240 * 60
+
+
 def test_optimizer_uses_bounded_reuse_to_fill_duration_when_unique_route_is_short():
     graph = nx.MultiDiGraph()
     _add_edge(graph, "S", "A", travel_time=300, osmid=10, key="start")

@@ -46,7 +46,7 @@ Run the automated suite with:
 uv run --locked pytest
 ```
 
-Latest verification: **86 tests passed**. Python compilation, `uv lock --check`,
+Latest verification: **87 tests passed**. Python compilation, `uv lock --check`,
 and `git diff --check` also passed.
 
 The `validate_travel_time.py` script checks sample edge calculations and

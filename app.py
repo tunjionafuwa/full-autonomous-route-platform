@@ -785,6 +785,11 @@ def main() -> None:
                 generate_route = st.form_submit_button("Generate route", use_container_width=True)
 
             if generate_route:
+                st.session_state.route = None
+                st.session_state.route_graph = None
+                st.session_state.map_view = "city"
+                st.session_state.route_generation_error = None
+                route = None
                 try:
                     with st.spinner("Loading streets and finding a route..."):
                         base_graph = load_prepared_city_graph(city)
@@ -939,12 +944,16 @@ def main() -> None:
                         st.session_state.map_revision += 1
                     st.rerun()
                 except Exception as exc:  # pragma: no cover - streamlit only
-                    st.error(f"Unable to generate route: {exc}")
+                        st.session_state.route_generation_error = str(exc)
+                        st.rerun()
     else:
         with st.container(key="openconfig"):
             if st.button("Plan a route", key="open-config"):
                 st.session_state.config_open = True
                 st.rerun()
+
+    if route_generation_error := st.session_state.get("route_generation_error"):
+        st.error(f"Unable to generate route: {route_generation_error}")
 
     if route is not None and st.session_state.get("map_view") == "route":
         estimated_minutes = route.duration_seconds / 60
