@@ -20,20 +20,17 @@ form one continuous route from the chosen start to finish; use the same place fo
 both endpoints to request a closed loop. Edge times are rounded conservatively for
 the solver and the exact route duration is checked before it is returned.
 
-The solver first seeks a route in the 5% target-duration window. If that window
-cannot be reached, it maximizes route duration under the hard time limit. POIs are
-then maximized within those duration constraints, followed by minimizing physical
-road-edge reuse (including reverse-direction travel), which is allowed up to the
-configured per-edge limit when needed. POI priority and route quality break
-subsequent ties. If CP-SAT cannot produce a
-route, the planner falls back to the bounded turn-aware search with the same reuse
-limit and preference for unique edges. If both searches fail, a shortest turn-aware
-endpoint route is used as a last resort, allowing edge reuse as necessary when reuse
-is enabled; it may not satisfy the POI or target-duration objectives. The itinerary
-reports unused time when the network or search cannot reach the target window. The
-displayed route polyline is rebuilt from the selected keyed road edges, oriented along
-the route, and its displayed distance and driving time are recalculated from that same
-edge sequence.
+The solver requires the driving duration to be between 95% and 100% of the
+selected duration; shorter routes are rejected rather than returned as successful.
+Within that range, it maximizes visited POIs, then minimizes physical road-edge
+reuse (including reverse-direction travel), which is allowed up to the configured
+per-edge limit when needed. POI priority and route quality break subsequent ties.
+If CP-SAT cannot produce a route, the planner tries the bounded turn-aware search
+and then a shortest-path fallback. Every fallback is subject to the same required
+duration range; if none finds a qualifying route, planning fails instead of
+returning a shorter itinerary. The displayed route polyline is rebuilt from the
+selected keyed road edges, oriented along the route, and its displayed distance and
+driving time are recalculated from that same edge sequence.
 
 When optional POI categories are selected, the planner loads matching OSM features
 (schools, colleges/universities, parks/gardens, museums/attractions, libraries, and

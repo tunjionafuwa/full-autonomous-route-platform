@@ -838,8 +838,15 @@ def main() -> None:
                             result.distance_m = edge_distance_m
                             result.driving_duration_seconds = edge_duration_seconds
                             result.duration_seconds = edge_duration_seconds
+                            minimum_duration_seconds = (
+                                target_time_minutes
+                                * 60
+                                * (1.0 - config.time_tolerance_ratio)
+                            )
                             result.feasible = (
                                 result.feasible
+                                and edge_duration_seconds
+                                >= minimum_duration_seconds
                                 and edge_duration_seconds <= target_time_minutes * 60
                             )
                             result.skipped_pois.extend(unavailable_pois)
@@ -905,10 +912,14 @@ def main() -> None:
                                         f"longer than the {target_time_minutes:g}-minute limit. "
                                         "Choose a longer duration or closer endpoints."
                                     )
+                                minimum_duration = target_time_minutes * (
+                                    1.0 - config.time_tolerance_ratio
+                                )
                                 raise ValueError(
-                                    f"A {road_mode.lower()}-road path exists within the time "
-                                    "limit, but the route planner could not construct a valid "
-                                    "route. Try changing the endpoints or duration."
+                                    "No route was found within the required "
+                                    f"{minimum_duration:.1f} to {target_time_minutes:g}-minute "
+                                    "driving-duration range. Shorter routes are not returned; "
+                                    "try changing the endpoints, duration, or road mode."
                                 )
                             mode_hint = (
                                 " City mode includes local streets and non-highway urban "
@@ -972,13 +983,6 @@ def main() -> None:
                     "Distance and driving time are recalculated from the exact selected "
                     "road-edge polyline and its edge travel-time attributes."
                 )
-                if route.time_slack_seconds > (
-                    route.time_budget_seconds * RoutingConfig().time_tolerance_ratio
-                ):
-                    st.warning(
-                        "The search did not find a route within 5% of the selected duration. "
-                        "This is the best feasible route found within the time limit."
-                    )
                 skipped_stops = getattr(route, "skipped_pois", ())
                 if skipped_stops:
                     displayed_stops = skipped_stops[:10]

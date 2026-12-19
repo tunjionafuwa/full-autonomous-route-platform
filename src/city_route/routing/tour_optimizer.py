@@ -78,14 +78,9 @@ class TourOptimizer:
         result = self._plan_with_cp_sat(
             graph, start, end, pois, time_budget_seconds
         )
-        target_duration = time_budget_seconds * (
-            1.0 - self.config.time_tolerance_ratio
-        )
         if (
             result is not None
-            and result.feasible
-            and result.reached_destination
-            and result.duration_seconds >= target_duration
+            and self._meets_duration_target(result, time_budget_seconds)
         ):
             return result
 
@@ -93,19 +88,49 @@ class TourOptimizer:
             graph, start, end, pois, time_budget_seconds
         )
         if (
-            fallback.feasible
-            and fallback.reached_destination
+            self._meets_duration_target(fallback, time_budget_seconds)
             and (result is None or self._is_better(fallback, result))
         ):
             return fallback
 
-        if result is not None:
+        if result is not None and self._meets_duration_target(
+            result, time_budget_seconds
+        ):
             return result
 
-        shortest_route = self._plan_with_shortest_path_fallback(
-            graph, start, end, pois, time_budget_seconds
+        if result is None:
+            shortest_route = self._plan_with_shortest_path_fallback(
+                graph, start, end, pois, time_budget_seconds
+            )
+            if shortest_route is not None and self._meets_duration_target(
+                shortest_route, time_budget_seconds
+            ):
+                return shortest_route
+
+        failed_result = self._empty_result(start, time_budget_seconds)
+        minimum_duration = self._minimum_target_duration_seconds(
+            time_budget_seconds
         )
-        return shortest_route or fallback
+        failed_result.explanation = [
+            "No route was found within the required driving-duration range "
+            f"of {minimum_duration:g} to {time_budget_seconds:g} seconds.",
+            "Routes below the required minimum duration are not returned.",
+        ]
+        return failed_result
+
+    def _minimum_target_duration_seconds(self, time_budget_seconds: float) -> float:
+        return time_budget_seconds * (1.0 - self.config.time_tolerance_ratio)
+
+    def _meets_duration_target(
+        self, result: TourResult, time_budget_seconds: float
+    ) -> bool:
+        return (
+            result.feasible
+            and result.reached_destination
+            and self._minimum_target_duration_seconds(time_budget_seconds)
+            <= result.duration_seconds
+            <= time_budget_seconds
+        )
 
     def _plan_with_shortest_path_fallback(
         self,
@@ -223,8 +248,14 @@ class TourOptimizer:
         driving_time = sum(road.travel_time for road in route_roads)
         physical_edges = [road.physical_id for road in route_roads]
         reused_count = len(physical_edges) - len(set(physical_edges))
-        if driving_time > time_budget_seconds or (
-            not self.config.allow_reuse and reused_count
+        if (
+            driving_time < self._minimum_target_duration_seconds(
+                time_budget_seconds
+            )
+            or driving_time > time_budget_seconds
+            or (
+                not self.config.allow_reuse and reused_count
+            )
         ):
             return None
 
@@ -472,15 +503,9 @@ class TourOptimizer:
         )
         model.Add(duration_expression <= time_budget_ms)
         target_duration_ms = math.ceil(
-            time_budget_ms * (1.0 - self.config.time_tolerance_ratio)
+            self._minimum_target_duration_seconds(time_budget_seconds) * 1000
         )
-        within_target_window = model.NewBoolVar("within_target_time_window")
-        model.Add(duration_expression >= target_duration_ms).OnlyEnforceIf(
-            within_target_window
-        )
-        model.Add(duration_expression < target_duration_ms).OnlyEnforceIf(
-            within_target_window.Not()
-        )
+        model.Add(duration_expression >= target_duration_ms)
 
         poi_visit_variables: dict[str, cp_model.IntVar] = {}
         normalized_priorities: dict[str, int] = {}
@@ -593,28 +618,22 @@ class TourOptimizer:
                 model.Add(expression <= value)
             return solver, True
 
-        solution_solver: Any = None
-        objective_solved = True
-        solution_solver, objective_solved = solve_current_objective(
-            within_target_window,
-            True,
-            solution_solver,
-        )
-        if solution_solver is None:
+        solution_solver: Any = cp_model.CpSolver()
+        solution_solver.parameters.num_search_workers = 1
+        if self.config.random_seed is not None:
+            solution_solver.parameters.random_seed = self.config.random_seed
+        feasibility_status = solution_solver.Solve(model)
+        if feasibility_status not in (
+            cp_model.OPTIMAL,
+            cp_model.FEASIBLE,
+        ):
             return None
-        target_window_found = solution_solver.BooleanValue(
-            within_target_window
-        )
 
         objectives = []
-        if target_window_found:
-            if candidate_pois:
-                objectives.append((poi_count, True))
-            objectives.append((duration_expression, True))
-        else:
-            objectives.append((duration_expression, True))
-            if candidate_pois:
-                objectives.append((poi_count, True))
+        objective_solved = True
+        if candidate_pois:
+            objectives.append((poi_count, True))
+        objectives.append((duration_expression, True))
         objectives.append((reuse_count, False))
         if candidate_pois:
             objectives.append((poi_priority_score, True))
@@ -662,7 +681,11 @@ class TourOptimizer:
         nodes = [start]
         nodes.extend(road.target for road in route_roads)
         driving_time = sum(road.travel_time for road in route_roads)
-        if driving_time > time_budget_seconds:
+        if (
+            driving_time
+            < self._minimum_target_duration_seconds(time_budget_seconds)
+            or driving_time > time_budget_seconds
+        ):
             return None
         turn_penalty_seconds = sum(
             self._turn_penalty(graph, previous, outgoing) or 0.0
@@ -721,23 +744,14 @@ class TourOptimizer:
             *omitted_pois,
             *(poi for poi in candidate_pois if poi.name not in selected_names),
         ]
-        target_duration = time_budget_seconds * (
-            1.0 - self.config.time_tolerance_ratio
-        )
         explanation = [
-            "OR-Tools CP-SAT found a route under the hard time budget.",
+            "OR-Tools CP-SAT found a route within the required driving-duration range.",
             "Closed tours return to the selected start node.",
         ]
-        if driving_time >= target_duration:
-            explanation.append(
-                f"The route is within {self.config.time_tolerance_ratio:.0%} "
-                "of the requested driving duration."
-            )
-        else:
-            explanation.append(
-                "No route within the requested duration window was found; "
-                "this is the best feasible route found by the solver."
-            )
+        explanation.append(
+            f"The route is within {self.config.time_tolerance_ratio:.0%} "
+            "of the requested driving duration."
+        )
         return TourResult(
             nodes=nodes,
             edge_keys=[road.key for road in route_roads],
@@ -930,8 +944,8 @@ class TourOptimizer:
                 if poi.name not in selected_names
             ),
         ]
-        target_duration = time_budget_seconds * (
-            1.0 - self.config.time_tolerance_ratio
+        target_duration = self._minimum_target_duration_seconds(
+            time_budget_seconds
         )
         if best.duration_seconds >= target_duration:
             best.explanation.append(
@@ -1468,20 +1482,6 @@ class TourOptimizer:
         return best_order, best_result
 
     def _is_better(self, candidate: TourResult, incumbent: TourResult) -> bool:
-        target_ratio = self.config.time_tolerance_ratio
-        candidate_in_window = candidate.duration_seconds >= (
-            candidate.time_budget_seconds * (1.0 - target_ratio)
-        )
-        incumbent_in_window = incumbent.duration_seconds >= (
-            incumbent.time_budget_seconds * (1.0 - target_ratio)
-        )
-        if candidate_in_window != incumbent_in_window:
-            return candidate_in_window
-
-        if not candidate_in_window and not math.isclose(
-            candidate.duration_seconds, incumbent.duration_seconds
-        ):
-            return candidate.duration_seconds > incumbent.duration_seconds
         if len(candidate.selected_pois) != len(incumbent.selected_pois):
             return len(candidate.selected_pois) > len(incumbent.selected_pois)
         if not math.isclose(candidate.duration_seconds, incumbent.duration_seconds):

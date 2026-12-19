@@ -88,7 +88,7 @@ def test_optimizer_shortlists_nearby_pois_across_selected_categories():
     )
     optimizer = TourOptimizer(RoutingConfig(max_poi_candidates=2))
 
-    result = optimizer.plan(graph, "S", "T", pois, time_budget_seconds=20)
+    result = optimizer.plan(graph, "S", "T", pois, time_budget_seconds=10)
 
     assert len(result.selected_pois) == 2
     assert {poi.category for poi in result.selected_pois} == {

@@ -58,6 +58,19 @@ def test_optimizer_prefers_longer_feasible_route_to_fill_time_budget():
     assert result.time_slack_seconds == pytest.approx(0)
 
 
+def test_optimizer_accepts_route_at_minimum_target_duration():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", travel_time=108 * 60)
+    _add_edge(graph, "A", "T", travel_time=120 * 60)
+
+    result = TourOptimizer().plan(
+        graph, "S", "T", [], time_budget_seconds=240 * 60
+    )
+
+    assert result.feasible and result.reached_destination
+    assert result.duration_seconds == pytest.approx(228 * 60)
+
+
 def test_optimizer_uses_bounded_reuse_to_fill_duration_when_unique_route_is_short():
     graph = nx.MultiDiGraph()
     _add_edge(graph, "S", "A", travel_time=300, osmid=10, key="start")
@@ -73,21 +86,17 @@ def test_optimizer_uses_bounded_reuse_to_fill_duration_when_unique_route_is_shor
     assert result.reused_edge_count == 1
 
 
-def test_optimizer_uses_heuristic_if_cp_sat_returns_a_short_feasible_route(monkeypatch):
+def test_optimizer_uses_heuristic_if_cp_sat_cannot_find_a_route(monkeypatch):
     graph = nx.MultiDiGraph()
     _add_edge(graph, "S", "A", travel_time=300, osmid=10, key="start")
     _add_edge(graph, "A", "T", travel_time=300, osmid=30, key="finish")
     _add_edge(graph, "A", "B", travel_time=3300, osmid=20, key="out")
     _add_edge(graph, "B", "A", travel_time=3300, osmid=20, key="return")
     optimizer = TourOptimizer()
-    short_result = optimizer._plan_with_shortest_path_fallback(
-        graph, "S", "T", [], 7200
-    )
-    assert short_result is not None
     monkeypatch.setattr(
         optimizer,
         "_plan_with_cp_sat",
-        lambda *_args: short_result,
+        lambda *_args: None,
     )
 
     result = optimizer.plan(graph, "S", "T", [], time_budget_seconds=7200)
@@ -188,9 +197,9 @@ def test_longest_route_wins_when_no_route_reaches_target_window():
 
     result = TourOptimizer().plan(graph, "S", "T", [poi], time_budget_seconds=100)
 
-    assert result.nodes == ["S", "B", "T"]
-    assert result.selected_pois == []
-    assert result.duration_seconds == pytest.approx(90)
+    assert not result.feasible
+    assert not result.reached_destination
+    assert "Routes below the required minimum duration are not returned." in result.explanation
 
 
 def test_optimizer_rejects_route_when_every_path_exceeds_budget():
@@ -218,7 +227,7 @@ def test_turn_aware_routing_prefers_straighter_equal_time_path():
     _add_edge(graph, "S", "B")
     _add_edge(graph, "B", "T")
 
-    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=10)
 
     assert result.nodes == ["S", "B", "T"]
     assert result.turn_penalty_seconds == 0
@@ -236,7 +245,7 @@ def test_turn_restrictions_are_respected():
     _add_edge(graph, "B", "T")
     graph.graph["prohibited_turns"] = {("S", "A", "T")}
 
-    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=10)
 
     assert result.nodes == ["S", "B", "T"]
 
@@ -248,7 +257,7 @@ def test_safety_costs_are_used_for_equal_time_routes():
     _add_edge(graph, "S", "B")
     _add_edge(graph, "B", "T")
 
-    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=10)
 
     assert result.nodes == ["S", "B", "T"]
     assert result.safety_cost_seconds == 0
@@ -261,7 +270,7 @@ def test_observed_speed_changes_add_a_comfort_penalty():
     _add_edge(graph, "S", "B", speed_kph=20)
     _add_edge(graph, "B", "T", speed_kph=20)
 
-    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=10)
 
     assert result.nodes == ["S", "B", "T"]
     assert result.comfort_cost_seconds == 0
@@ -293,7 +302,7 @@ def test_optimizer_prefers_unique_route_when_reuse_is_an_alternative():
     _add_edge(graph, "A", "T", osmid=50)
     poi = PointOfInterest("B", "B", priority=1)
 
-    result = TourOptimizer().plan(graph, "S", "T", [poi], time_budget_seconds=30)
+    result = TourOptimizer().plan(graph, "S", "T", [poi], time_budget_seconds=25)
 
     assert result.nodes == ["S", "A", "B", "C", "A", "T"]
     assert result.reused_edge_count == 0
@@ -312,9 +321,8 @@ def test_optimizer_can_disable_physical_edge_reuse():
         RoutingConfig(allow_reuse=False)
     ).plan(graph, "S", "T", [poi], time_budget_seconds=20)
 
-    assert result.nodes == ["S", "A", "T"]
+    assert not result.feasible
     assert result.reused_edge_count == 0
-    assert [poi.name for poi in result.skipped_pois] == ["B"]
 
 
 def test_heuristic_fallback_preserves_a_route_with_bounded_reuse(monkeypatch):
@@ -348,9 +356,8 @@ def test_optimizer_uses_shortest_path_when_both_searches_fail(monkeypatch):
 
     result = optimizer.plan(graph, "S", "T", [], 20)
 
-    assert result.feasible and result.reached_destination
-    assert result.nodes == ["S", "A", "T"]
-    assert result.edge_keys == ["start", "finish"]
+    assert not result.feasible
+    assert not result.reached_destination
 
 
 def test_shortest_path_fallback_can_close_a_cycle(monkeypatch):
@@ -367,6 +374,5 @@ def test_shortest_path_fallback_can_close_a_cycle(monkeypatch):
 
     result = optimizer.plan(graph, "S", "S", [], 20)
 
-    assert result.feasible and result.reached_destination
-    assert result.nodes == ["S", "A", "S"]
-    assert result.reused_edge_count == 1
+    assert not result.feasible
+    assert not result.reached_destination
