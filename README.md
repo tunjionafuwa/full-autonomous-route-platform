@@ -20,11 +20,12 @@ form one continuous route from the chosen start to finish; use the same place fo
 both endpoints to request a closed loop. Edge times are rounded conservatively for
 the solver and the exact route duration is checked before it is returned.
 
-The solver maximizes visited POIs under the hard time limit, then prefers routes in
-the 5% target-duration window and uses as much of the available time as possible.
-Physical road-edge reuse (including reverse-direction travel) is minimized after
-duration, and is allowed up to the configured per-edge limit when needed. POI
-priority and route quality break subsequent ties. If CP-SAT cannot produce a
+The solver first seeks a route in the 5% target-duration window. If that window
+cannot be reached, it maximizes route duration under the hard time limit. POIs are
+then maximized within those duration constraints, followed by minimizing physical
+road-edge reuse (including reverse-direction travel), which is allowed up to the
+configured per-edge limit when needed. POI priority and route quality break
+subsequent ties. If CP-SAT cannot produce a
 route, the planner falls back to the bounded turn-aware search with the same reuse
 limit and preference for unique edges. If both searches fail, a shortest turn-aware
 endpoint route is used as a last resort, allowing edge reuse as necessary when reuse

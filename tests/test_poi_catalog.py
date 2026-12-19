@@ -122,8 +122,8 @@ def test_optimizer_maximizes_stop_count_before_priority():
     graph.add_edge("H", "T", travel_time=5)
     graph.add_edge("S", "B", travel_time=3)
     graph.add_edge("B", "T", travel_time=3)
-    graph.add_edge("B", "C", travel_time=3)
-    graph.add_edge("C", "T", travel_time=3)
+    graph.add_edge("B", "C", travel_time=6)
+    graph.add_edge("C", "T", travel_time=6)
     pois = [
         PointOfInterest("High priority", "H", priority=100),
         PointOfInterest("Stop B", "B", priority=1),

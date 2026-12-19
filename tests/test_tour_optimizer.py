@@ -157,7 +157,7 @@ def test_optimizer_explores_equal_quality_road_alternatives_reproducibly():
     assert route_for_seed(4) == route_for_seed(4)
 
 
-def test_optimizer_maximizes_poi_visits_before_duration_window():
+def test_optimizer_prioritizes_target_window_before_poi_count():
     graph = nx.MultiDiGraph()
     _add_edge(graph, "S", "X", travel_time=49)
     _add_edge(graph, "X", "T", travel_time=49)
@@ -172,10 +172,25 @@ def test_optimizer_maximizes_poi_visits_before_duration_window():
     result = TourOptimizer().plan(graph, "S", "T", pois, time_budget_seconds=100)
 
     assert result.feasible and result.reached_destination
-    assert result.nodes == ["S", "A", "B", "T"]
-    assert [poi.name for poi in result.selected_pois] == ["Stop A", "Stop B"]
-    assert result.duration_seconds == pytest.approx(90)
+    assert result.nodes == ["S", "X", "T"]
+    assert result.selected_pois == []
+    assert result.duration_seconds == pytest.approx(98)
     assert result.duration_seconds <= 100
+
+
+def test_longest_route_wins_when_no_route_reaches_target_window():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", travel_time=40)
+    _add_edge(graph, "A", "T", travel_time=40)
+    _add_edge(graph, "S", "B", travel_time=45)
+    _add_edge(graph, "B", "T", travel_time=45)
+    poi = PointOfInterest("Stop A", "A")
+
+    result = TourOptimizer().plan(graph, "S", "T", [poi], time_budget_seconds=100)
+
+    assert result.nodes == ["S", "B", "T"]
+    assert result.selected_pois == []
+    assert result.duration_seconds == pytest.approx(90)
 
 
 def test_optimizer_rejects_route_when_every_path_exceeds_budget():

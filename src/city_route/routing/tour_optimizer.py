@@ -593,22 +593,33 @@ class TourOptimizer:
                 model.Add(expression <= value)
             return solver, True
 
-        objectives = []
-        if candidate_pois:
-            objectives.append((poi_count, True))
-        objectives.extend(
-            (
-                (within_target_window, True),
-                (duration_expression, True),
-                (reuse_count, False),
-            )
+        solution_solver: Any = None
+        objective_solved = True
+        solution_solver, objective_solved = solve_current_objective(
+            within_target_window,
+            True,
+            solution_solver,
         )
+        if solution_solver is None:
+            return None
+        target_window_found = solution_solver.BooleanValue(
+            within_target_window
+        )
+
+        objectives = []
+        if target_window_found:
+            if candidate_pois:
+                objectives.append((poi_count, True))
+            objectives.append((duration_expression, True))
+        else:
+            objectives.append((duration_expression, True))
+            if candidate_pois:
+                objectives.append((poi_count, True))
+        objectives.append((reuse_count, False))
         if candidate_pois:
             objectives.append((poi_priority_score, True))
         objectives.extend(((pattern_score, True), (route_cost, False)))
 
-        solution_solver: Any = None
-        objective_solved = True
         for expression, maximize in objectives:
             if not objective_solved:
                 break
@@ -1457,9 +1468,6 @@ class TourOptimizer:
         return best_order, best_result
 
     def _is_better(self, candidate: TourResult, incumbent: TourResult) -> bool:
-        if len(candidate.selected_pois) != len(incumbent.selected_pois):
-            return len(candidate.selected_pois) > len(incumbent.selected_pois)
-
         target_ratio = self.config.time_tolerance_ratio
         candidate_in_window = candidate.duration_seconds >= (
             candidate.time_budget_seconds * (1.0 - target_ratio)
@@ -1470,6 +1478,12 @@ class TourOptimizer:
         if candidate_in_window != incumbent_in_window:
             return candidate_in_window
 
+        if not candidate_in_window and not math.isclose(
+            candidate.duration_seconds, incumbent.duration_seconds
+        ):
+            return candidate.duration_seconds > incumbent.duration_seconds
+        if len(candidate.selected_pois) != len(incumbent.selected_pois):
+            return len(candidate.selected_pois) > len(incumbent.selected_pois)
         if not math.isclose(candidate.duration_seconds, incumbent.duration_seconds):
             return candidate.duration_seconds > incumbent.duration_seconds
         if candidate.reused_edge_count != incumbent.reused_edge_count:
