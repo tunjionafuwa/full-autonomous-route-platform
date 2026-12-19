@@ -1,6 +1,5 @@
 import pytest
-import geopandas as gpd
-from shapely.geometry import Point, Polygon
+from shapely.geometry import Polygon
 
 import app
 
@@ -9,11 +8,13 @@ def test_resolve_place_map_location_returns_state_bounds(monkeypatch):
     calls = []
     florida = Polygon([(-87.6, 24.3), (-80.0, 24.3), (-80.0, 31.0), (-87.6, 31.0)])
 
-    def geocode_to_gdf(query):
+    def geocode(query, *, polygon, user_agent):
         calls.append(query)
-        return gpd.GeoDataFrame(geometry=[florida], crs="EPSG:4326")
+        assert polygon is True
+        assert user_agent == app.GEOCODER_USER_AGENT
+        return florida
 
-    monkeypatch.setattr(app.ox, "geocode_to_gdf", geocode_to_gdf)
+    monkeypatch.setattr(app, "geocode", geocode)
 
     center, bounds, boundary = app.resolve_place_map_location("  Florida, USA  ")
 
@@ -25,11 +26,7 @@ def test_resolve_place_map_location_returns_state_bounds(monkeypatch):
 
 def test_resolve_place_map_location_returns_city_bounds(monkeypatch):
     paris = Polygon([(2.2, 48.8), (2.4, 48.8), (2.4, 48.9), (2.2, 48.9)])
-    monkeypatch.setattr(
-        app.ox,
-        "geocode_to_gdf",
-        lambda _query: gpd.GeoDataFrame(geometry=[paris], crs="EPSG:4326"),
-    )
+    monkeypatch.setattr(app, "geocode", lambda *_args, **_kwargs: paris)
 
     center, bounds, boundary = app.resolve_place_map_location("Paris, France")
 
@@ -38,30 +35,15 @@ def test_resolve_place_map_location_returns_city_bounds(monkeypatch):
     assert boundary == paris.__geo_interface__
 
 
-def test_resolve_place_map_location_uses_point_fallback(monkeypatch):
-    point = Point(-73.9855, 40.758)
-    monkeypatch.setattr(
-        app.ox,
-        "geocode_to_gdf",
-        lambda _query: gpd.GeoDataFrame(geometry=[point], crs="EPSG:4326"),
-    )
+def test_resolve_place_map_location_uses_geocoded_geometry(monkeypatch):
+    area = Polygon([(-73.99, 40.75), (-73.98, 40.75), (-73.98, 40.76), (-73.99, 40.76)])
+    monkeypatch.setattr(app, "geocode", lambda *_args, **_kwargs: area)
 
     center, bounds, boundary = app.resolve_place_map_location("Times Square, New York, USA")
 
-    assert center == (40.758, -73.9855)
-    assert bounds is None
-    assert boundary is None
-
-
-def test_resolve_place_map_location_falls_back_when_no_area_is_available(monkeypatch):
-    monkeypatch.setattr(app.ox, "geocode_to_gdf", lambda _query: (_ for _ in ()).throw(ValueError("no boundary")))
-    monkeypatch.setattr(app.ox, "geocode", lambda _query: (25.7617, -80.1918))
-
-    center, bounds, boundary = app.resolve_place_map_location("Miami, USA")
-
-    assert center == (25.7617, -80.1918)
-    assert bounds is None
-    assert boundary is None
+    assert center == pytest.approx((40.755, -73.985))
+    assert bounds == (-73.99, 40.75, -73.98, 40.76)
+    assert boundary == area.__geo_interface__
 
 
 def test_resolve_place_map_location_requires_query():
@@ -73,8 +55,7 @@ def test_resolve_place_map_location_reports_unresolved_place(monkeypatch):
     def fail(_query):
         raise LookupError("not found")
 
-    monkeypatch.setattr(app.ox, "geocode_to_gdf", fail)
-    monkeypatch.setattr(app.ox, "geocode", fail)
+    monkeypatch.setattr(app, "geocode", fail)
 
     with pytest.raises(ValueError, match="Could not find 'Atlantis, Ocean'"):
         app.resolve_place_map_location("Atlantis, Ocean")

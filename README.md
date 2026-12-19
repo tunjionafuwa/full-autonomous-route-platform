@@ -6,33 +6,82 @@ This repository provides a prototype city routing application built around a tim
 
 - `app.py`: Streamlit entry point
 - `src/city_route/config.py`: central routing configuration
-- `src/city_route/graph/`: OSMnx graph loading and preprocessing
+- `src/city_route/graph/`: Pyrosm PBF parsing and graph preprocessing
 - `src/city_route/geometry/`: geometry and pattern scoring utilities
-- `src/city_route/routing/`: search and route planner
-- `src/city_route/models/`: route dataclasses
+- `src/city_route/routing/`: OR-Tools tour optimization and bounded fallbacks
+- `src/city_route/models/`: tour and POI data models
 - `tests/`: small synthetic graph tests
 
 ## Routing strategy
 
-The prototype uses a bounded beam-style search over candidate steps, prioritizing:
+For every route, the planner treats the selected duration as a hard upper limit and
+uses an OR-Tools CP-SAT circuit model over directed road edges. The selected edges
+form one continuous route from the chosen start to finish; use the same place for
+both endpoints to request a closed loop. Edge times are rounded conservatively for
+the solver and the exact route duration is checked before it is returned.
 
-1. Remaining time feasibility
-2. Pattern-aware turn and shape scoring
-3. Destination progress
-4. Controlled edge reuse only when necessary
+The solver maximizes visited POIs under the hard time limit, then minimizes physical
+road-edge reuse (including reverse-direction travel) before preferring routes in the
+5% target-duration window, longer duration, POI priority, and route quality. Reuse is
+allowed up to the configured per-edge limit when needed. If CP-SAT cannot produce a
+route, the planner falls back to the bounded turn-aware search with the same reuse
+limit and preference for unique edges. If both searches fail, a shortest turn-aware
+endpoint route is used as a last resort, allowing edge reuse as necessary when reuse
+is enabled; it may not satisfy the POI or target-duration objectives. The itinerary
+reports unused time when the network or search cannot reach the target window. The
+displayed route polyline is rebuilt from the selected keyed road edges, oriented along
+the route, and its displayed distance and driving time are recalculated from that same
+edge sequence.
 
-This keeps the algorithm explainable and testable, while avoiding a full-blown city-scale combinatorial search.
+When optional POI categories are selected, the planner loads matching OSM features
+(schools, colleges/universities, parks/gardens, museums/attractions, libraries, and
+cycleways) as candidate stops. Multiple categories can be selected.
+The optimizer selects reachable POIs along the route while respecting the same
+time-budget constraint. Turn restrictions are excluded from the circuit; turn,
+safety, and comfort costs guide route-quality tie-breaks. For closed loops, the turn
+at the return to the start is included in pattern scoring.
+POIs farther than 500 m from a road in the selected mode are marked unavailable
+rather than counted as visited from a distant snap.
+All POIs that can individually fit are considered by default; `max_poi_candidates`
+can optionally cap that set. Model search is time-bounded, so its result is not a
+proof of global optimality. Infeasible or unreachable stops are reported as not visited.
+
+Select one or more feature types in the Streamlit planner's **Optional POIs** multi-select
+and generate the route. The route duration covers driving time; no additional stop time
+is assigned to POIs.
+
+Cycleways are represented by a point halfway along each mapped cycleway and snapped
+to the nearest suitable driving road; selecting Cycleways does not make the vehicle
+route travel along the cycleway itself. The route map clusters POIs and distinguishes
+visited stops from stops that did not fit or could not be reached.
+
+Higher priority values only break ties after target-window status, POI count, and
+duration. The itinerary summary reports elapsed and unused time so it is clear how
+closely the tour fills its budget. The road loader derives a relative comfort penalty
+from known OSM `surface` and `smoothness` tags. No crash history, live traffic, or
+complete turn-restriction dataset is currently loaded, so these route costs must not
+be interpreted as a safety guarantee.
+
+Graphs can also supply non-negative `safety_cost_seconds` and
+`comfort_cost_seconds` edge attributes. Turn restrictions can be supplied as
+`graph.graph["prohibited_turns"]`, containing `(from_node, via_node, to_node)` tuples;
+the road loader does not currently import restriction relations from OSM.
 
 ## Road network modes
 
-Select City, Rural, or Highway when generating a route. The first attempt uses only the selected OpenStreetMap `highway` classes. If an endpoint cannot be snapped or the selected network is disconnected, the app downloads a bounded corridor of drivable roads between the endpoints and retries. Fetched roads from other classes are available as connectors only when selected-mode roads still cannot connect the route.
+Select City, Rural, or Highway when generating a route. Pyrosm downloads and caches
+the place's OSM PBF extract, then the first attempt uses only the selected `highway`
+classes. If an endpoint cannot be snapped or the selected network is disconnected,
+Pyrosm downloads/crops the bounded route corridor and retries using only those same
+selected classes. If those roads still cannot connect the route, planning fails
+instead of silently adding roads from another mode.
 
-- City: `living_street`, `residential`, `service`, `tertiary`, and `tertiary_link`
+- City: `living_street`, `residential`, `service`, `unclassified`, `tertiary`,
+  `tertiary_link`, `secondary`, `secondary_link`, `primary`, and `primary_link`
 - Rural: `unclassified`, `tertiary`, `tertiary_link`, `secondary`, `secondary_link`, `primary`, and `primary_link`
 - Highway: `motorway`, `motorway_link`, `trunk`, and `trunk_link`
 
-These are road-class presets, not geographic urban/rural detection. Some classes, such as `tertiary`, can occur in more than one setting and are shared by the City and Rural presets.
-Ad-hoc corridor downloads are buffered by 2 km and limited to endpoint pairs within 75 km.
+These are road-class presets, not geographic urban/rural detection. Some classes, such as `tertiary`, can occur in more than one setting and are shared by the City and Rural presets. Ad-hoc corridors are buffered by 2 km and limited to endpoint pairs within 75 km.
 
 ## Quick start
 
@@ -40,6 +89,8 @@ Ad-hoc corridor downloads are buffered by 2 km and limited to endpoint pairs wit
 uv sync
 uv run streamlit run app.py
 ```
+
+Pyrosm locates regional extracts from Geofabrik, BBBike, or Movisda, downloads the relevant `.osm.pbf` files, and reuses cached downloads on later requests. Place-name lookup uses Pyrosm's Nominatim geocoder. An internet connection is required the first time a region is requested.
 
 ## Testing
 
@@ -49,6 +100,6 @@ uv run pytest
 
 ## Notes
 
-- The graph loader retries a secondary Overpass endpoint and caches successfully downloaded city graphs as GraphML under `.cache/city-route/graphs/` for later outages. A first-time city load still requires an available Overpass endpoint.
+- Pyrosm caches downloaded PBF extracts and cropped areas in its default data directory; Streamlit caches parsed city graphs during the app session.
 - Edge identity operates direction-independently for physical street segments.
 - Pattern scoring is intentionally heuristic and configurable.

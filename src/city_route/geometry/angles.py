@@ -13,5 +13,4 @@ def angle_between_vectors(v1: tuple[float, float], v2: tuple[float, float]) -> f
 
 
 def turn_angle_degrees(prev_vec: tuple[float, float], next_vec: tuple[float, float]) -> float:
-    angle = angle_between_vectors(prev_vec, next_vec)
-    return min(angle, 180.0 - angle) if angle > 90.0 else angle
+    return angle_between_vectors(prev_vec, next_vec)

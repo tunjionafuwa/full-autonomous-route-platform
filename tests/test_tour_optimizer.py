@@ -1,0 +1,276 @@
+import networkx as nx
+import pytest
+
+from city_route.config import RoutingConfig
+from city_route.models.tour import PointOfInterest
+from city_route.routing.tour_optimizer import TourOptimizer
+
+
+def _add_edge(graph, source, target, travel_time=5, **attributes):
+    edge_key = attributes.pop("key", None)
+    graph.add_edge(
+        source,
+        target,
+        key=edge_key,
+        length=travel_time * 2,
+        travel_time=travel_time,
+        **attributes,
+    )
+
+
+def test_optional_poi_selection_prefers_higher_priority_when_only_one_fits():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A")
+    _add_edge(graph, "A", "T")
+    _add_edge(graph, "S", "B")
+    _add_edge(graph, "B", "T")
+    pois = [
+        PointOfInterest("Low", "A", priority=2),
+        PointOfInterest("High", "B", priority=8),
+    ]
+
+    result = TourOptimizer(RoutingConfig()).plan(
+        graph, "S", "T", pois, time_budget_seconds=10
+    )
+
+    assert result.feasible and result.reached_destination
+    assert [poi.name for poi in result.selected_pois] == ["High"]
+    assert result.priority_score == 8
+    assert result.duration_seconds == pytest.approx(10)
+    assert result.duration_seconds <= 10
+
+
+def test_optimizer_prefers_longer_feasible_route_to_fill_time_budget():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", travel_time=5)
+    _add_edge(graph, "A", "T", travel_time=5)
+    _add_edge(graph, "S", "B", travel_time=5)
+    _add_edge(graph, "B", "C", travel_time=5)
+    _add_edge(graph, "C", "D", travel_time=5)
+    _add_edge(graph, "D", "T", travel_time=5)
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+
+    assert result.nodes == ["S", "B", "C", "D", "T"]
+    assert result.duration_seconds == pytest.approx(20)
+    assert result.time_budget_seconds == pytest.approx(20)
+    assert result.time_slack_seconds == pytest.approx(0)
+
+
+def test_optimizer_explores_equal_quality_road_alternatives_reproducibly():
+    graph = nx.MultiDiGraph()
+    for index in range(8):
+        middle = f"M{index}"
+        _add_edge(graph, "S", middle, key=f"out-{index}")
+        _add_edge(graph, middle, "T", key=f"back-{index}")
+
+    def route_for_seed(seed):
+        result = TourOptimizer(RoutingConfig(random_seed=seed)).plan(
+            graph, "S", "T", [], time_budget_seconds=10
+        )
+        return result.nodes[1]
+
+    explored_routes = {route_for_seed(seed) for seed in range(12)}
+
+    assert len(explored_routes) > 1
+    assert route_for_seed(4) == route_for_seed(4)
+
+
+def test_optimizer_maximizes_poi_visits_before_duration_window():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "X", travel_time=49)
+    _add_edge(graph, "X", "T", travel_time=49)
+    _add_edge(graph, "S", "A", travel_time=30)
+    _add_edge(graph, "A", "B", travel_time=30)
+    _add_edge(graph, "B", "T", travel_time=30)
+    pois = [
+        PointOfInterest("Stop A", "A"),
+        PointOfInterest("Stop B", "B"),
+    ]
+
+    result = TourOptimizer().plan(graph, "S", "T", pois, time_budget_seconds=100)
+
+    assert result.feasible and result.reached_destination
+    assert result.nodes == ["S", "A", "B", "T"]
+    assert [poi.name for poi in result.selected_pois] == ["Stop A", "Stop B"]
+    assert result.duration_seconds == pytest.approx(90)
+    assert result.duration_seconds <= 100
+
+
+def test_optimizer_rejects_route_when_every_path_exceeds_budget():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", travel_time=7)
+    _add_edge(graph, "A", "T", travel_time=7)
+    _add_edge(graph, "S", "B", travel_time=6)
+    _add_edge(graph, "B", "C", travel_time=6)
+    _add_edge(graph, "C", "T", travel_time=6)
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=10)
+
+    assert not result.feasible
+    assert not result.reached_destination
+
+
+def test_turn_aware_routing_prefers_straighter_equal_time_path():
+    graph = nx.MultiDiGraph()
+    graph.add_node("S", x=0, y=0)
+    graph.add_node("A", x=0, y=1)
+    graph.add_node("B", x=1, y=0)
+    graph.add_node("T", x=2, y=0)
+    _add_edge(graph, "S", "A")
+    _add_edge(graph, "A", "T")
+    _add_edge(graph, "S", "B")
+    _add_edge(graph, "B", "T")
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+
+    assert result.nodes == ["S", "B", "T"]
+    assert result.turn_penalty_seconds == 0
+
+
+def test_turn_restrictions_are_respected():
+    graph = nx.MultiDiGraph()
+    graph.add_node("S", x=0, y=0)
+    graph.add_node("A", x=1, y=0)
+    graph.add_node("B", x=1, y=1)
+    graph.add_node("T", x=2, y=0)
+    _add_edge(graph, "S", "A")
+    _add_edge(graph, "A", "T")
+    _add_edge(graph, "S", "B")
+    _add_edge(graph, "B", "T")
+    graph.graph["prohibited_turns"] = {("S", "A", "T")}
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+
+    assert result.nodes == ["S", "B", "T"]
+
+
+def test_safety_costs_are_used_for_equal_time_routes():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A")
+    _add_edge(graph, "A", "T", safety_cost_seconds=20)
+    _add_edge(graph, "S", "B")
+    _add_edge(graph, "B", "T")
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+
+    assert result.nodes == ["S", "B", "T"]
+    assert result.safety_cost_seconds == 0
+
+
+def test_observed_speed_changes_add_a_comfort_penalty():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", speed_kph=30)
+    _add_edge(graph, "A", "T", speed_kph=10)
+    _add_edge(graph, "S", "B", speed_kph=20)
+    _add_edge(graph, "B", "T", speed_kph=20)
+
+    result = TourOptimizer().plan(graph, "S", "T", [], time_budget_seconds=20)
+
+    assert result.nodes == ["S", "B", "T"]
+    assert result.comfort_cost_seconds == 0
+
+
+def test_optimizer_allows_reverse_physical_edge_reuse_when_needed_for_poi():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", osmid=10, key="start")
+    _add_edge(graph, "A", "B", osmid=20, key="out")
+    _add_edge(graph, "B", "A", osmid=20, key="return")
+    _add_edge(graph, "A", "T", osmid=30, key="finish")
+    poi = PointOfInterest("B", "B", priority=1)
+
+    result = TourOptimizer().plan(graph, "S", "T", [poi], time_budget_seconds=20)
+
+    assert result.nodes == ["S", "A", "B", "A", "T"]
+    assert result.reused_edge_count == 1
+    assert result.edge_keys == ["start", "out", "return", "finish"]
+    assert [poi.name for poi in result.selected_pois] == ["B"]
+
+
+def test_optimizer_prefers_unique_route_when_reuse_is_an_alternative():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", osmid=10)
+    _add_edge(graph, "A", "B", osmid=20, key="out")
+    _add_edge(graph, "B", "A", osmid=20, key="return")
+    _add_edge(graph, "B", "C", osmid=30)
+    _add_edge(graph, "C", "A", osmid=40)
+    _add_edge(graph, "A", "T", osmid=50)
+    poi = PointOfInterest("B", "B", priority=1)
+
+    result = TourOptimizer().plan(graph, "S", "T", [poi], time_budget_seconds=30)
+
+    assert result.nodes == ["S", "A", "B", "C", "A", "T"]
+    assert result.reused_edge_count == 0
+    assert [poi.name for poi in result.selected_pois] == ["B"]
+
+
+def test_optimizer_can_disable_physical_edge_reuse():
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", osmid=10, key="start")
+    _add_edge(graph, "A", "B", osmid=20, key="out")
+    _add_edge(graph, "B", "A", osmid=20, key="return")
+    _add_edge(graph, "A", "T", osmid=30, key="finish")
+    poi = PointOfInterest("B", "B", priority=1)
+
+    result = TourOptimizer(
+        RoutingConfig(allow_reuse=False)
+    ).plan(graph, "S", "T", [poi], time_budget_seconds=20)
+
+    assert result.nodes == ["S", "A", "T"]
+    assert result.reused_edge_count == 0
+    assert [poi.name for poi in result.skipped_pois] == ["B"]
+
+
+def test_heuristic_fallback_preserves_a_route_with_bounded_reuse(monkeypatch):
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", osmid=10, key="start")
+    _add_edge(graph, "A", "B", osmid=20, key="out")
+    _add_edge(graph, "B", "A", osmid=20, key="return")
+    _add_edge(graph, "A", "T", osmid=30, key="finish")
+    poi = PointOfInterest("B", "B", priority=1)
+    optimizer = TourOptimizer()
+    monkeypatch.setattr(optimizer, "_plan_with_cp_sat", lambda *_args: None)
+
+    result = optimizer.plan(graph, "S", "T", [poi], 20)
+
+    assert result.feasible
+    assert result.reused_edge_count == 1
+    assert [selected.name for selected in result.selected_pois] == ["B"]
+
+
+def test_optimizer_uses_shortest_path_when_both_searches_fail(monkeypatch):
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", key="start")
+    _add_edge(graph, "A", "T", key="finish")
+    optimizer = TourOptimizer()
+    monkeypatch.setattr(optimizer, "_plan_with_cp_sat", lambda *_args: None)
+    monkeypatch.setattr(
+        optimizer,
+        "_plan_with_heuristic",
+        lambda *_args: optimizer._empty_result("S", 20),
+    )
+
+    result = optimizer.plan(graph, "S", "T", [], 20)
+
+    assert result.feasible and result.reached_destination
+    assert result.nodes == ["S", "A", "T"]
+    assert result.edge_keys == ["start", "finish"]
+
+
+def test_shortest_path_fallback_can_close_a_cycle(monkeypatch):
+    graph = nx.MultiDiGraph()
+    _add_edge(graph, "S", "A", osmid=10, key="out")
+    _add_edge(graph, "A", "S", osmid=10, key="return")
+    optimizer = TourOptimizer()
+    monkeypatch.setattr(optimizer, "_plan_with_cp_sat", lambda *_args: None)
+    monkeypatch.setattr(
+        optimizer,
+        "_plan_with_heuristic",
+        lambda *_args: optimizer._empty_result("S", 20),
+    )
+
+    result = optimizer.plan(graph, "S", "S", [], 20)
+
+    assert result.feasible and result.reached_destination
+    assert result.nodes == ["S", "A", "S"]
+    assert result.reused_edge_count == 1

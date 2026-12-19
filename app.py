@@ -1,29 +1,45 @@
 from __future__ import annotations
 
+import html
+import math
+from dataclasses import replace
+from xml.etree import ElementTree
+
 import networkx as nx
 import folium
-import osmnx as ox
+from folium.plugins import MarkerCluster
 import streamlit as st
+from pyproj import Geod, Transformer
+from pyrosm import geocode
 from pathlib import Path
-from pyproj import Transformer
 from shapely.geometry import LineString
+from shapely.ops import linemerge, transform
 from streamlit_folium import st_folium
 
 from city_route.config import RoutingConfig
 from city_route.graph.loader import (
+    GEOCODER_USER_AGENT,
+    POI_CATEGORY_FILTERS,
+    POI_SNAP_TOLERANCE_M,
     ROAD_MODE_HIGHWAY_VALUES,
     ROUTE_CORRIDOR_BUFFER_M,
     add_travel_attributes,
     build_recovery_graph,
     filter_graph_by_road_mode,
     load_city_graph,
+    load_city_pois,
     load_route_corridor_graph,
+    nearest_graph_node,
+    nearest_graph_nodes,
 )
 from city_route.graph.preprocessing import prepare_graph
-from city_route.routing.router import RoutePlanner
+from city_route.models.tour import PointOfInterest
+from city_route.routing.tour_optimizer import TourOptimizer
 
 
 DEFAULT_MAP_CENTER = (40.7580, -73.9855)
+GPX_NAMESPACE = "http://www.topografix.com/GPX/1/1"
+ElementTree.register_namespace("", GPX_NAMESPACE)
 _endpoint_focus = st.components.v1.declare_component(
     "endpoint_focus",
     path=str(Path(__file__).parent / "components" / "endpoint_focus"),
@@ -42,30 +58,21 @@ def resolve_place_map_location(
         raise ValueError("Enter a place to search.")
 
     try:
-        places = ox.geocode_to_gdf(query)
-        if places.empty:
-            raise ValueError("No place geometry was returned.")
-        geometry = places.geometry.iloc[0]
+        geometry = geocode(query, polygon=True, user_agent=GEOCODER_USER_AGENT)
         if geometry is None or geometry.is_empty:
             raise ValueError("The place result has no geometry.")
 
         center = geometry.representative_point()
         center_coordinates = (float(center.y), float(center.x))
         west, south, east, north = (float(value) for value in geometry.bounds)
-        if west < east and south < north:
-            boundary = (
-                geometry.__geo_interface__
-                if geometry.geom_type in {"Polygon", "MultiPolygon"}
-                else None
-            )
-            return center_coordinates, (west, south, east, north), boundary
-        return center_coordinates, None, None
+        boundary = (
+            geometry.__geo_interface__
+            if geometry.geom_type in {"Polygon", "MultiPolygon"}
+            else None
+        )
+        return center_coordinates, (west, south, east, north), boundary
     except Exception as exc:  # pragma: no cover - network/provider errors
-        try:
-            latitude, longitude = ox.geocode(query)
-            return (float(latitude), float(longitude)), None, None
-        except Exception as fallback_exc:
-            raise ValueError(f"Could not find '{query}'. Check the place name and try again.") from fallback_exc
+        raise ValueError(f"Could not find '{query}'. Check the place name and try again.") from exc
 
 
 def update_city_map_state(session_state, query: str) -> None:
@@ -242,8 +249,9 @@ def resolve_location_coordinates(graph: nx.MultiDiGraph, query: str) -> tuple[fl
         pass
 
     try:
-        latitude, longitude = ox.geocode(query)
-        return float(latitude), float(longitude)
+        geometry = geocode(query, polygon=False, user_agent=GEOCODER_USER_AGENT)
+        point = geometry.representative_point()
+        return float(point.y), float(point.x)
     except Exception as exc:  # pragma: no cover - user input validation
         raise ValueError(f"Could not resolve '{query}' to a graph node. Use a place name or coordinates like '40.7128,-74.0060'.") from exc
 
@@ -257,12 +265,7 @@ def resolve_graph_node(
     if query in graph.nodes:
         return query
     latitude, longitude = coordinates or resolve_location_coordinates(graph, query)
-    node, distance_m = ox.nearest_nodes(
-        graph,
-        longitude,
-        latitude,
-        return_dist=True,
-    )
+    node, distance_m = nearest_graph_node(graph, latitude, longitude)
     if float(distance_m) > ROUTE_CORRIDOR_BUFFER_M:
         raise ValueError(
             f"The nearest road is more than {ROUTE_CORRIDOR_BUFFER_M / 1000:g} km from '{query}'."
@@ -287,29 +290,43 @@ def _transform_node_to_folium(graph, node: str) -> tuple[float, float]:
     return (y, x)
 
 
-def _geometry_to_folium_coords(graph, geometry) -> list[tuple[float, float]]:
-    if geometry is None:
+def _geometry_to_folium_coords(
+    graph, geometry
+) -> list[list[tuple[float, float]]]:
+    if geometry is None or geometry.is_empty:
         return []
+    if geometry.geom_type == "LineString":
+        geometries = [geometry]
+    elif geometry.geom_type == "MultiLineString":
+        geometries = list(geometry.geoms)
+    else:
+        return []
+
     crs = _graph_crs(graph)
     if crs not in {"EPSG:4326", "4326"}:
-        try:
-            transformer = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
-            xs, ys = geometry.xy
-            new_xs, new_ys = transformer.transform(xs, ys)
-            geometry = LineString(list(zip(new_xs, new_ys)))
-        except Exception:
-            pass
-    return [(float(lat), float(lon)) for lon, lat in geometry.coords]
+        transformer = Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+        geometries = [
+            transform(transformer.transform, line) for line in geometries
+        ]
+    return [
+        [(float(lat), float(lon)) for lon, lat in line.coords]
+        for line in geometries
+        if not line.is_empty and len(line.coords) >= 2
+    ]
 
 
-def _select_edge_geometry(graph, u: str, v: str):
+def _select_edge_data(graph, u: str, v: str, edge_key=None):
     if u not in graph.nodes or v not in graph.nodes:
         return None
     edge_data = graph.get_edge_data(u, v, default={})
     if not edge_data:
         return None
 
-    if isinstance(graph, nx.MultiDiGraph):
+    if graph.is_multigraph():
+        if edge_key in edge_data:
+            return edge_data[edge_key]
+        if edge_key is not None:
+            raise ValueError(f"Selected route edge {u!r}->{v!r} ({edge_key!r}) is missing.")
         candidates = []
         for key, attrs in edge_data.items():
             if not isinstance(attrs, dict):
@@ -318,64 +335,156 @@ def _select_edge_geometry(graph, u: str, v: str):
             candidates.append((weight, key, attrs))
         if not candidates:
             return None
-        _, _, attrs = min(candidates, key=lambda item: item[0])
-        geometry = attrs.get("geometry")
-        if geometry is not None:
-            return geometry
-        return LineString([
-            (float(graph.nodes[u]["x"]), float(graph.nodes[u]["y"])),
-            (float(graph.nodes[v]["x"]), float(graph.nodes[v]["y"])),
-        ])
+        return min(candidates, key=lambda item: item[0])[2]
 
-    attrs = edge_data
-    geometry = attrs.get("geometry")
-    if geometry is not None:
-        return geometry
-    return LineString([
-        (float(graph.nodes[u]["x"]), float(graph.nodes[u]["y"])),
-        (float(graph.nodes[v]["x"]), float(graph.nodes[v]["y"])),
-    ])
+    return edge_data
 
 
-def build_route_geometry(graph, route_nodes):
-    """Rebuild the route from the actual OSM edge geometries, preserving route order and direction."""
+def calculate_route_edge_metrics(graph, route_nodes, edge_keys=None):
+    """Build the selected-edge polyline and total its geometric distance and travel time."""
     if not route_nodes:
-        return LineString()
+        return LineString(), 0.0, 0.0
+    if any(node not in graph.nodes for node in route_nodes):
+        raise ValueError("The route contains nodes missing from its road graph.")
+    if edge_keys is not None and len(edge_keys) != len(route_nodes) - 1:
+        raise ValueError("The route edge keys do not match the route node sequence.")
 
-    route_nodes = [node for node in route_nodes if node in graph.nodes]
-    if len(route_nodes) < 2:
-        return LineString()
+    crs = _graph_crs(graph)
+    transformer = (
+        None
+        if crs in {"EPSG:4326", "4326"}
+        else Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    )
+    geod = Geod(ellps="WGS84")
+    coordinates = []
+    distance_m = 0.0
+    duration_seconds = 0.0
+    for index, (u, v) in enumerate(zip(route_nodes, route_nodes[1:])):
+        edge_key = edge_keys[index] if edge_keys and index < len(edge_keys) else None
+        attrs = _select_edge_data(graph, u, v, edge_key)
+        if attrs is None:
+            raise ValueError(f"The route references missing road edge {u!r}->{v!r}.")
+        geometry = attrs.get("geometry")
+        if geometry is None or geometry.is_empty:
+            geometry = LineString([
+                (float(graph.nodes[u]["x"]), float(graph.nodes[u]["y"])),
+                (float(graph.nodes[v]["x"]), float(graph.nodes[v]["y"])),
+            ])
+        if geometry.geom_type == "MultiLineString":
+            geometry = linemerge(geometry)
+        if geometry.geom_type != "LineString":
+            raise ValueError(f"Route edge {u!r}->{v!r} has unsupported geometry.")
 
-    segments = []
-    for u, v in zip(route_nodes, route_nodes[1:]):
-        geometry = _select_edge_geometry(graph, u, v)
-        if geometry is None:
-            continue
-        segments.append(list(_geometry_to_folium_coords(graph, geometry)))
+        edge_coordinates = list(geometry.coords)
+        source = (float(graph.nodes[u]["x"]), float(graph.nodes[u]["y"]))
+        target = (float(graph.nodes[v]["x"]), float(graph.nodes[v]["y"]))
+        forward_error = (
+            (edge_coordinates[0][0] - source[0]) ** 2
+            + (edge_coordinates[0][1] - source[1]) ** 2
+            + (edge_coordinates[-1][0] - target[0]) ** 2
+            + (edge_coordinates[-1][1] - target[1]) ** 2
+        )
+        reverse_error = (
+            (edge_coordinates[-1][0] - source[0]) ** 2
+            + (edge_coordinates[-1][1] - source[1]) ** 2
+            + (edge_coordinates[0][0] - target[0]) ** 2
+            + (edge_coordinates[0][1] - target[1]) ** 2
+        )
+        if reverse_error < forward_error:
+            edge_coordinates.reverse()
+        edge_coordinates[0] = source
+        edge_coordinates[-1] = target
 
-    if not segments:
-        return LineString()
+        edge_line = LineString(edge_coordinates)
+        if transformer is not None:
+            edge_line = transform(transformer.transform, edge_line)
+        distance_m += geod.geometry_length(edge_line)
+        edge_duration = float(attrs.get("travel_time", attrs.get("length", 0.0)))
+        if not math.isfinite(edge_duration) or edge_duration < 0:
+            raise ValueError(f"Route edge {u!r}->{v!r} has invalid travel time.")
+        duration_seconds += edge_duration
 
-    combined = []
-    for idx, segment in enumerate(segments):
-        if idx == 0:
-            combined.extend(segment)
-            continue
-        if segment and combined and segment[0] == combined[-1]:
-            combined.extend(segment[1:])
+        segment = list(edge_line.coords)
+        if coordinates:
+            coordinates.extend(segment[1:])
         else:
-            combined.extend(segment)
+            coordinates.extend(segment)
 
-    if len(combined) < 2:
-        return LineString()
-    return LineString([(lon, lat) for lat, lon in combined])
+    return LineString(coordinates), distance_m, duration_seconds
+
+
+def build_route_geometry(graph, route_nodes, edge_keys=None):
+    """Build a continuous polyline from the selected road edges in route order."""
+    geometry, _, _ = calculate_route_edge_metrics(graph, route_nodes, edge_keys)
+    return geometry
+
+
+def build_route_gpx(graph, route, route_name="Wayfinder route") -> bytes:
+    """Export the route's exact road-edge polyline as GPX route and track points."""
+    if not route.nodes:
+        raise ValueError("The route does not contain any points to export as GPX.")
+    geometry, _, _ = calculate_route_edge_metrics(
+        graph,
+        route.nodes,
+        getattr(route, "edge_keys", None),
+    )
+    if len(geometry.coords) >= 2:
+        coordinates = list(geometry.coords)
+    elif len(route.nodes) == 1:
+        latitude, longitude = _transform_node_to_folium(graph, route.nodes[0])
+        coordinates = [(longitude, latitude)]
+    else:
+        raise ValueError("The route geometry could not be built for GPX export.")
+
+    def element(parent, name, **attributes):
+        return ElementTree.SubElement(
+            parent,
+            f"{{{GPX_NAMESPACE}}}{name}",
+            {key: str(value) for key, value in attributes.items()},
+        )
+
+    root = ElementTree.Element(
+        f"{{{GPX_NAMESPACE}}}gpx",
+        {"version": "1.1", "creator": "Wayfinder City Route Studio"},
+    )
+    route_element = element(root, "rte")
+    element(route_element, "name").text = route_name
+    track_element = element(root, "trk")
+    element(track_element, "name").text = route_name
+    track_segment = element(track_element, "trkseg")
+
+    for longitude, latitude, *_ in coordinates:
+        point_attributes = {"lat": f"{latitude:.8f}", "lon": f"{longitude:.8f}"}
+        element(route_element, "rtept", **point_attributes)
+        element(track_segment, "trkpt", **point_attributes)
+
+    return ElementTree.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _poi_map_location(
+    graph, poi: PointOfInterest
+) -> tuple[float, float] | None:
+    coordinates = poi.coordinates
+    if coordinates is not None:
+        latitude, longitude = (float(value) for value in coordinates)
+        if (
+            math.isfinite(latitude)
+            and math.isfinite(longitude)
+            and -90 <= latitude <= 90
+            and -180 <= longitude <= 180
+        ):
+            return latitude, longitude
+    node = poi.node
+    if node in graph.nodes:
+        return _transform_node_to_folium(graph, node)
+    return None
 
 
 def render_route_map(graph, route) -> folium.Map:
     if not route.nodes:
         return folium.Map(location=[0.0, 0.0], zoom_start=2)
 
-    all_nodes = [node for node in route.nodes if node in graph.nodes]
+    all_nodes = list(route.nodes)
     if not all_nodes:
         return folium.Map(location=[0.0, 0.0], zoom_start=2)
 
@@ -389,23 +498,25 @@ def render_route_map(graph, route) -> folium.Map:
         zoom_start=14,
         tiles="OpenStreetMap",
         control_scale=True,
+        returned_objects=[],
     )
 
     for u, v, attrs in graph.edges(data=True):
-        try:
-            if "geometry" in attrs:
-                coords = _geometry_to_folium_coords(graph, attrs["geometry"])
-            else:
-                coords = [
+        if "geometry" in attrs:
+            edge_lines = _geometry_to_folium_coords(graph, attrs["geometry"])
+        else:
+            edge_lines = [[
                     _transform_node_to_folium(graph, u),
                     _transform_node_to_folium(graph, v),
-                ]
+                ]]
+        for coords in edge_lines:
             if coords:
                 folium.PolyLine(coords, color="#5dade2", weight=2, opacity=0.35).add_to(route_map)
-        except KeyError:
-            continue
 
-    route_geometry = build_route_geometry(graph, all_nodes)
+    route_line_coords = []
+    route_geometry = build_route_geometry(
+        graph, all_nodes, getattr(route, "edge_keys", None)
+    )
     if route_geometry and len(route_geometry.coords) >= 2:
         route_line_coords = [(float(lat), float(lon)) for lon, lat in route_geometry.coords]
         folium.PolyLine(route_line_coords, color="#ff6b6b", weight=6, opacity=0.95).add_to(route_map)
@@ -421,6 +532,34 @@ def render_route_map(graph, route) -> folium.Map:
         popup="End",
         icon=folium.Icon(color="red", icon="flag", prefix="fa"),
     ).add_to(route_map)
+    poi_cluster = MarkerCluster(name="POIs").add_to(route_map)
+    poi_locations = []
+    route_pois = [
+        (poi, True) for poi in getattr(route, "selected_pois", ())
+    ] + [
+        (poi, False) for poi in getattr(route, "skipped_pois", ())
+    ]
+    for poi, visited in route_pois:
+        location = _poi_map_location(graph, poi)
+        if location is None:
+            continue
+        poi_locations.append(location)
+        status = "Visited" if visited else "Not visited"
+        folium.Marker(
+            location=location,
+            popup=folium.Popup(
+                html.escape(f"{status}: {poi.name} (priority {poi.priority:g})")
+            ),
+            tooltip=f"{status}: {poi.name}",
+            icon=folium.Icon(
+                color="blue" if visited else "gray",
+                icon="star" if visited else "question-circle",
+                prefix="fa",
+            ),
+        ).add_to(poi_cluster)
+    map_bounds = list(route_line_coords or route_coords) + poi_locations
+    if len(map_bounds) > 1:
+        route_map.fit_bounds(map_bounds)
     return route_map
 
 
@@ -428,6 +567,14 @@ def render_route_map(graph, route) -> folium.Map:
 def load_prepared_city_graph(place: str):
     graph = load_city_graph(place)
     return prepare_graph(add_travel_attributes(graph))
+
+
+@st.cache_data(show_spinner=False)
+def load_city_poi_catalog(
+    place: str,
+    categories: tuple[str, ...],
+):
+    return load_city_pois(place, categories)
 
 
 def _render_styles() -> None:
@@ -449,10 +596,10 @@ def _render_styles() -> None:
         [data-testid="stAppViewBlockContainer"] { padding: 0 !important; max-width: none !important; }
         [data-testid="stMainBlockContainer"] { padding: 0 !important; max-width: none !important; }
         [data-testid="stSidebar"] { display: none !important; }
-        .st-key-map { position: fixed; inset: 0; z-index: 0; padding: 0; margin: 0; }
-        .st-key-map [data-testid="stCustomComponentV1"],
-        .st-key-map iframe { width: 100vw !important; height: 100vh !important; border: 0 !important; }
-        .st-key-config, .st-key-route {
+        .st-key-map-stage { position: fixed; inset: 0; z-index: 0; padding: 0; margin: 0; }
+        .st-key-map-stage [data-testid="stCustomComponentV1"],
+        .st-key-map-stage iframe { width: 100vw !important; height: 100vh !important; border: 0 !important; }
+        .st-key-config-panel, .st-key-route-summary {
             position: fixed; z-index: 20; background: var(--paper); border: 1px solid rgba(29,41,39,.08);
             box-shadow: 0 10px 36px rgba(29,41,39,.13); border-radius: 10px;
         }
@@ -462,56 +609,56 @@ def _render_styles() -> None:
         .brand-mark { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 8px; color: #fff; background: var(--green); font-size: 18px; }
         .brand-name { font: 700 16px 'Space Grotesk', sans-serif; letter-spacing: 0; color: var(--ink); }
         .brand-sub { color: var(--muted); font-size: 11px; margin-top: 1px; }
-        .st-key-config {
+        .st-key-config-panel {
             left: 20px; top: 82px; width: 340px; padding: 18px; max-height: calc(100vh - 105px); overflow-y: auto;
             background: rgba(255,254,250,.68); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
         }
-        .st-key-config [data-testid="stElementContainer"].st-key-city {
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-city-input {
             width: 264px; margin-left: 16px;
         }
-        .st-key-config [data-testid="stElementContainer"].st-key-city [data-testid="stTextInput"] {
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-city-input [data-testid="stTextInput"] {
             width: 100%; max-width: 100%; box-sizing: border-box;
         }
-        .st-key-config [data-testid="stElementContainer"].st-key-road,
-        .st-key-config [data-testid="stElementContainer"].st-key-start,
-        .st-key-config [data-testid="stElementContainer"].st-key-end {
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-road-mode,
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-start-input-widget,
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-end-input-widget {
             width: 264px; max-width: calc(100vw - 58px); margin-left: 16px;
         }
-        .st-key-config [data-testid="stElementContainer"].st-key-road [data-testid="stSelectbox"],
-        .st-key-config [data-testid="stElementContainer"].st-key-start [data-testid="stTextInput"],
-        .st-key-config [data-testid="stElementContainer"].st-key-end [data-testid="stTextInput"] {
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-road-mode [data-testid="stSelectbox"],
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-start-input-widget [data-testid="stTextInput"],
+        .st-key-config-panel [data-testid="stElementContainer"].st-key-end-input-widget [data-testid="stTextInput"] {
             width: 100%; max-width: 100%; box-sizing: border-box;
         }
-        .st-key-config h3, .st-key-route h3 { font: 600 18px 'Space Grotesk', sans-serif; letter-spacing: 0; color: var(--ink) !important; margin: 0 0 4px; }
+        .st-key-config-panel h3, .st-key-route-summary h3 { font: 600 18px 'Space Grotesk', sans-serif; letter-spacing: 0; color: var(--ink) !important; margin: 0 0 4px; }
         .panel-caption { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
-        .st-key-config label { font-size: 12px !important; font-weight: 600 !important; color: #48534f !important; }
-        .st-key-config input { border-radius: 6px !important; border-color: var(--line) !important; background: rgba(255,255,255,.94) !important; color: var(--ink) !important; }
-        .st-key-config [data-testid="stSlider"] { padding-top: 2px; }
-        .st-key-config [data-testid="stSlider"] [role="slider"] { background: var(--green); }
-        .st-key-config [data-testid="stButton"] button,
+        .st-key-config-panel label { font-size: 12px !important; font-weight: 600 !important; color: #48534f !important; }
+        .st-key-config-panel input { border-radius: 6px !important; border-color: var(--line) !important; background: rgba(255,255,255,.94) !important; color: var(--ink) !important; }
+        .st-key-config-panel [data-testid="stSlider"] { padding-top: 2px; }
+        .st-key-config-panel [data-testid="stSlider"] [role="slider"] { background: var(--green); }
+        .st-key-config-panel [data-testid="stButton"] button,
         .st-key-openconfig [data-testid="stButton"] button {
             min-height: 40px; border-radius: 6px; border: 1px solid var(--green); background: var(--green); color: white;
             font-weight: 700; transition: background .16s ease, transform .16s ease;
         }
-        .st-key-config [data-testid="stButton"] button:hover,
+        .st-key-config-panel [data-testid="stButton"] button:hover,
         .st-key-openconfig [data-testid="stButton"] button:hover { background: #105f4a; color: white; transform: translateY(-1px); }
-        .st-key-config [data-testid="stHorizontalBlock"] { align-items: flex-start; gap: 8px; }
-        .st-key-config [data-testid="stButton"] button { min-height: 34px; padding: 0 10px; }
+        .st-key-config-panel [data-testid="stHorizontalBlock"] { align-items: flex-start; gap: 8px; }
+        .st-key-config-panel [data-testid="stButton"] button { min-height: 34px; padding: 0 10px; }
         .st-key-openconfig { position: fixed; z-index: 20; left: 20px; top: 82px; width: max-content; }
-        .st-key-route { right: 20px; bottom: 20px; width: 310px; padding: 16px; }
+        .st-key-route-summary { right: 20px; bottom: 20px; width: 310px; padding: 16px; }
         .summary-kicker { color: var(--green); font-size: 10px; font-weight: 700; text-transform: uppercase; margin-bottom: 5px; }
         .summary-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; }
         .summary-value { font: 600 20px 'Space Grotesk', sans-serif; }
         .summary-label { color: var(--muted); font-size: 11px; margin-top: 2px; }
-        .st-key-config [data-testid="stAlert"] { padding: 10px 12px; }
+        .st-key-config-panel [data-testid="stAlert"] { padding: 10px 12px; }
         @media (max-width: 640px) {
             .st-key-topbar { left: 50px; top: 10px; }
-            .st-key-config { left: 10px; top: 230px; width: min(340px, calc(100vw - 20px)); max-height: calc(100vh - 240px); }
-            .st-key-config [data-testid="stElementContainer"].st-key-city {
+            .st-key-config-panel { left: 10px; top: 120px; width: min(340px, calc(100vw - 20px)); max-height: calc(100vh - 130px); }
+            .st-key-config-panel [data-testid="stElementContainer"].st-key-city-input {
                 width: min(264px, calc(100vw - 58px));
             }
-            .st-key-route { right: 10px; left: 10px; bottom: 10px; width: auto; }
-            .st-key-openconfig { left: 10px; top: 230px; }
+            .st-key-route-summary { right: 10px; left: 10px; bottom: 10px; width: auto; }
+            .st-key-openconfig { left: 10px; top: 120px; }
         }
         </style>
         """,
@@ -581,6 +728,7 @@ def main() -> None:
             height=1000,
             use_container_width=True,
             returned_objects=["last_clicked", "bounds", "zoom", "center"],
+            # returned_objects=[],
             key=map_key,
             feature_group_to_add=endpoint_marker_group,
         )
@@ -625,7 +773,15 @@ def main() -> None:
             end = st.text_input("Finish", key="end-input-widget", on_change=_on_end_input_change)
             with st.form("route-form"):
                 target_time_minutes = st.slider("Target duration", 5, 500, 45, format="%d min", key="target-time")
-                search_limit = st.number_input("Search effort", min_value=20, max_value=2000, value=300, step=20, key="search-limit")
+                poi_categories = st.multiselect(
+                    "Optional POIs",
+                    options=list(POI_CATEGORY_FILTERS),
+                    help=(
+                        "Choose one or more OpenStreetMap feature types. The planner "
+                        "will select as many individual locations as fit the trip time."
+                    ),
+                    key="poi-categories",
+                )
                 generate_route = st.form_submit_button("Generate route", use_container_width=True)
 
             if generate_route:
@@ -634,29 +790,73 @@ def main() -> None:
                         base_graph = load_prepared_city_graph(city)
                         start_coordinates = resolve_location_coordinates(base_graph, start)
                         end_coordinates = resolve_location_coordinates(base_graph, end)
-                        graph = filter_graph_by_road_mode(base_graph, road_mode)
-                        config = RoutingConfig(
-                            target_time_seconds=target_time_minutes * 60,
-                            max_search_steps=int(search_limit),
+                        category_pois = load_city_poi_catalog(
+                            city,
+                            tuple(poi_categories),
                         )
-                        planner = RoutePlanner(config)
+                        requested_pois = category_pois
+                        poi_coordinates = []
+                        for poi in requested_pois:
+                            if poi.coordinates is None:
+                                raise ValueError(
+                                    f"OSM POI '{poi.name}' is missing coordinates."
+                                )
+                            poi_coordinates.append(poi.coordinates)
+                        graph = filter_graph_by_road_mode(base_graph, road_mode)
+                        config = RoutingConfig()
+
+                        def plan_on_graph(current_graph):
+                            current_start = resolve_graph_node(
+                                current_graph, start, start_coordinates
+                            )
+                            current_end = resolve_graph_node(
+                                current_graph, end, end_coordinates
+                            )
+                            resolved_pois = []
+                            unavailable_pois = []
+                            snapped = nearest_graph_nodes(current_graph, poi_coordinates)
+                            for poi, (node, distance_m) in zip(requested_pois, snapped):
+                                if distance_m > POI_SNAP_TOLERANCE_M:
+                                    unavailable_pois.append(poi)
+                                    continue
+                                resolved_pois.append(replace(poi, node=node))
+
+                            result = TourOptimizer(config).plan(
+                                current_graph,
+                                current_start,
+                                current_end,
+                                resolved_pois,
+                                target_time_minutes * 60,
+                            )
+                            _, edge_distance_m, edge_duration_seconds = (
+                                calculate_route_edge_metrics(
+                                    current_graph,
+                                    result.nodes,
+                                    result.edge_keys,
+                                )
+                            )
+                            result.distance_m = edge_distance_m
+                            result.driving_duration_seconds = edge_duration_seconds
+                            result.duration_seconds = edge_duration_seconds
+                            result.feasible = (
+                                result.feasible
+                                and edge_duration_seconds <= target_time_minutes * 60
+                            )
+                            result.skipped_pois.extend(unavailable_pois)
+                            return result, current_start, current_end
+
                         route = None
                         start_node = None
                         end_node = None
-
                         if graph.number_of_edges() > 0:
                             try:
-                                start_node = resolve_graph_node(graph, start, start_coordinates)
-                                end_node = resolve_graph_node(graph, end, end_coordinates)
+                                route, start_node, end_node = plan_on_graph(graph)
                             except (ValueError, nx.NetworkXException):
-                                pass
-                            else:
-                                route = planner.route(graph, start_node, end_node)
+                                route = None
 
                         if route is None or not route.feasible or not route.reached_destination:
                             patch_graph = load_route_corridor_graph(
-                                start_coordinates,
-                                end_coordinates,
+                                start_coordinates, end_coordinates
                             )
                             merged_mode_graph = filter_graph_by_road_mode(
                                 nx.compose(base_graph, patch_graph),
@@ -684,14 +884,41 @@ def main() -> None:
                                 mode_start_node,
                                 mode_end_node,
                             )
-                            start_node = resolve_graph_node(graph, start, start_coordinates)
-                            end_node = resolve_graph_node(graph, end, end_coordinates)
-                            route = planner.route(graph, start_node, end_node)
+                            route, start_node, end_node = plan_on_graph(graph)
 
                         if not route.feasible or not route.reached_destination:
+                            if (
+                                start_node in graph
+                                and end_node in graph
+                                and nx.has_path(graph, start_node, end_node)
+                            ):
+                                shortest_duration = nx.shortest_path_length(
+                                    graph,
+                                    start_node,
+                                    end_node,
+                                    weight="travel_time",
+                                )
+                                if shortest_duration > target_time_minutes * 60:
+                                    raise ValueError(
+                                        f"The shortest {road_mode.lower()}-road route is "
+                                        f"approximately {shortest_duration / 60:.1f} minutes, "
+                                        f"longer than the {target_time_minutes:g}-minute limit. "
+                                        "Choose a longer duration or closer endpoints."
+                                    )
+                                raise ValueError(
+                                    f"A {road_mode.lower()}-road path exists within the time "
+                                    "limit, but the route planner could not construct a valid "
+                                    "route. Try changing the endpoints or duration."
+                                )
+                            mode_hint = (
+                                " City mode includes local streets and non-highway urban "
+                                "connectors; motorways and trunk roads are excluded."
+                                if road_mode == "City"
+                                else ""
+                            )
                             raise ValueError(
-                                f"No connected route could be found on or near the {road_mode.lower()} network, "
-                                "even after downloading roads along the endpoint corridor."
+                                f"No connected route was found using the selected {road_mode.lower()} "
+                                f"road classes, even after downloading road corridors.{mode_hint}"
                             )
                         st.session_state.city = city
                         st.session_state.route_mode = road_mode
@@ -718,6 +945,56 @@ def main() -> None:
                 f'<div><div class="summary-value">{route.pattern_score:.0f}<span style="font-size:12px">/100</span></div><div class="summary-label">Pattern score</div></div></div>',
                 unsafe_allow_html=True,
             )
+            st.download_button(
+                "Download GPX",
+                data=build_route_gpx(
+                    st.session_state.route_graph,
+                    route,
+                    f"{route_mode} route",
+                ),
+                file_name="wayfinder-route.gpx",
+                mime="application/gpx+xml",
+                use_container_width=True,
+                key="download-route-gpx",
+            )
+            if hasattr(route, "selected_pois"):
+                selected_stops = route.selected_pois
+                st.caption(
+                    f"Visited {len(selected_stops)} optional POI(s); "
+                    f"priority: {route.priority_score:g}."
+                )
+                st.caption(
+                    f"Trip time: {route.duration_seconds / 60:.1f} of "
+                    f"{route.time_budget_seconds / 60:.1f} min; "
+                    f"{route.time_slack_seconds / 60:.1f} min unused."
+                )
+                st.caption(
+                    "Distance and driving time are recalculated from the exact selected "
+                    "road-edge polyline and its edge travel-time attributes."
+                )
+                if route.time_slack_seconds > (
+                    route.time_budget_seconds * RoutingConfig().time_tolerance_ratio
+                ):
+                    st.warning(
+                        "The search did not find a route within 5% of the selected duration. "
+                        "This is the best feasible route found within the time limit."
+                    )
+                skipped_stops = getattr(route, "skipped_pois", ())
+                if skipped_stops:
+                    displayed_stops = skipped_stops[:10]
+                    stop_names = ", ".join(poi.name for poi in displayed_stops)
+                    remaining_count = len(skipped_stops) - len(displayed_stops)
+                    if remaining_count:
+                        stop_names += f", and {remaining_count} more"
+                    st.caption(
+                        "Not visited (budget, road connectivity, or search limit): "
+                        + stop_names
+                    )
+                st.caption(
+                    "Road comfort uses OSM surface/smoothness tags when available. "
+                    "Live traffic, crash-risk data, and complete turn restrictions are "
+                    "not available here; this is not a safety guarantee."
+                )
 
 
 if __name__ == "__main__":

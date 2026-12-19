@@ -3,9 +3,11 @@
 Validate the travel-time model to ensure it's correctly calculating route durations.
 """
 
-from city_route.graph.loader import add_travel_attributes, load_city_graph
+import statistics
+import sys
+
+from city_route.graph.loader import add_travel_attributes, load_city_graph, nearest_graph_node
 from city_route.graph.preprocessing import prepare_graph
-import osmnx as ox
 
 print("="*80)
 print("TRAVEL-TIME MODEL VALIDATION")
@@ -26,6 +28,7 @@ print("Format: (u, v) -> length_m, speed_kph, travel_time_sec, calc_check")
 print("-" * 80)
 
 sample_edges = list(graph.edges(data=True))[:5]
+validation_errors = 0 if sample_edges else 1
 for u, v, data in sample_edges:
     length_m = float(data.get("length", 0))
     speed_kph = float(data.get("speed_kph", 0))
@@ -35,9 +38,11 @@ for u, v, data in sample_edges:
     if speed_kph > 0:
         expected_time = (length_m / 1000.0) * 3600.0 / speed_kph
         check = "✓" if abs(expected_time - travel_time_sec) < 0.1 else "✗ MISMATCH"
+        validation_errors += check != "✓"
     else:
         expected_time = 0
         check = "✗ NO SPEED"
+        validation_errors += 1
     
     print(f"({u}, {v})")
     print(f"  Length: {length_m:.1f}m, Speed: {speed_kph:.1f} km/h")
@@ -47,8 +52,6 @@ for u, v, data in sample_edges:
 print("\n" + "="*80)
 print("TRAVEL-TIME DISTRIBUTION ANALYSIS")
 print("="*80)
-
-import statistics
 
 all_speeds = []
 all_times = []
@@ -67,6 +70,9 @@ for u, v, data in graph.edges(data=True):
     if travel_time < 0:
         negative_time_count += 1
 
+if not all_speeds:
+    raise RuntimeError("The loaded graph contains no edges to validate.")
+
 print(f"\nEdges with zero/negative speed: {zero_speed_count}")
 print(f"Edges with negative travel_time: {negative_time_count}")
 print(f"\nSpeed statistics (km/h):")
@@ -74,7 +80,8 @@ print(f"  Mean: {statistics.mean(all_speeds):.1f}")
 print(f"  Median: {statistics.median(all_speeds):.1f}")
 print(f"  Min: {min(all_speeds):.1f}")
 print(f"  Max: {max(all_speeds):.1f}")
-print(f"  Stdev: {statistics.stdev(all_speeds):.1f}")
+speed_stdev = statistics.stdev(all_speeds) if len(all_speeds) > 1 else 0.0
+print(f"  Stdev: {speed_stdev:.1f}")
 
 valid_times = [t for t in all_times if t > 0]
 print(f"\nTravel-time statistics (seconds):")
@@ -82,7 +89,8 @@ print(f"  Mean: {statistics.mean(valid_times):.2f}")
 print(f"  Median: {statistics.median(valid_times):.2f}")
 print(f"  Min: {min(valid_times):.2f}")
 print(f"  Max: {max(valid_times):.2f}")
-print(f"  Stdev: {statistics.stdev(valid_times):.2f}")
+time_stdev = statistics.stdev(valid_times) if len(valid_times) > 1 else 0.0
+print(f"  Stdev: {time_stdev:.2f}")
 
 # Test with a simple route
 print("\n" + "="*80)
@@ -91,8 +99,8 @@ print("="*80)
 
 try:
     graph = prepare_graph(graph)
-    start = ox.nearest_nodes(graph, -74.0060, 40.7128)  # Times Square
-    end = ox.nearest_nodes(graph, -73.9872, 40.7061)    # Brooklyn Bridge
+    start = nearest_graph_node(graph, 40.7128, -74.0060)[0]  # Times Square
+    end = nearest_graph_node(graph, 40.7061, -73.9872)[0]    # Brooklyn Bridge
     
     # Simple shortest path
     import networkx as nx
@@ -110,7 +118,7 @@ try:
         u, v = path[i], path[i+1]
         edge_data = graph.get_edge_data(u, v, default={})
         
-        if isinstance(graph, nx.MultiDiGraph):
+        if graph.is_multigraph():
             candidates = [(k, item.get("travel_time", item.get("length", 0))) 
                          for k, item in edge_data.items() if isinstance(item, dict)]
             if candidates:
@@ -125,25 +133,24 @@ try:
         length = float(data.get("length", 0))
         speed = float(data.get("speed_kph", 0))
         
-        total_distance += length
-        total_time += travel_time
-        
         print(f"Edge {i+1}: {u} -> {v}")
         print(f"  Length: {length:.0f}m, Speed: {speed:.0f} km/h, Time: {travel_time:.2f}s")
     
-    # Sum all edges
+    # Sum every route edge once.
+    total_distance = 0.0
+    total_time = 0.0
     for i in range(len(path)-1):
         u, v = path[i], path[i+1]
         edge_data = graph.get_edge_data(u, v, default={})
         
-        if isinstance(graph, nx.MultiDiGraph):
+        if graph.is_multigraph():
             candidates = [(k, item.get("travel_time", item.get("length", 0))) 
                          for k, item in edge_data.items() if isinstance(item, dict)]
             if candidates:
                 key, travel_time = min(candidates, key=lambda x: x[1])
                 data = edge_data[key]
             else:
-                continue
+                raise ValueError(f"No usable edge data for {u} -> {v}")
         else:
             data = edge_data
             travel_time = float(data.get("travel_time", 0))
@@ -160,7 +167,15 @@ try:
     
 except Exception as e:
     print(f"Error: {e}")
+    sys.exit(1)
 
 print("\n" + "="*80)
-print("CONCLUSION: Travel-time model is correctly implemented.")
+if negative_time_count or validation_errors:
+    print(
+        "VALIDATION FAILED: "
+        f"{validation_errors} sample mismatch(es), "
+        f"{negative_time_count} negative travel-time edge(s)."
+    )
+    sys.exit(1)
+print("CONCLUSION: Travel-time calculations and route aggregation passed.")
 print("="*80)
